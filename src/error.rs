@@ -11,6 +11,7 @@ use crate::core::provider::Fault;
 #[derive(Debug, PartialEq)]
 pub(crate) enum AppError {
     Unauthorized,
+    Forbidden,
     InvalidMessage,
     MessageIncomplete { field: &'static str },
     UnknownCategory,
@@ -60,6 +61,7 @@ impl IntoResponse for AppError {
 fn status(err: &AppError) -> StatusCode {
     match err {
         AppError::Unauthorized => StatusCode::UNAUTHORIZED,
+        AppError::Forbidden => StatusCode::FORBIDDEN,
         AppError::TenantConflict => StatusCode::CONFLICT,
         AppError::InvalidMessage
         | AppError::MessageIncomplete { .. }
@@ -83,6 +85,7 @@ fn client_message(err: &AppError) -> String {
         AppError::Unauthorized => {
             "The API key is missing or wrong. Send Authorization: Bearer <key>.".to_owned()
         }
+        AppError::Forbidden => "Only tenant local can add a tenant.".to_owned(),
         AppError::InvalidMessage => "Send a JSON array of messages.".to_owned(),
         AppError::MessageIncomplete { field } => {
             format!("A message needs a non-empty {field}.")
@@ -124,6 +127,7 @@ mod tests {
 
     #[test]
     fn tenant_registration_errors_use_client_statuses() {
+        assert_eq!(status(AppError::Forbidden), StatusCode::FORBIDDEN);
         assert_eq!(status(AppError::InvalidTenantId), StatusCode::BAD_REQUEST);
         assert_eq!(status(AppError::TenantKeyRequired), StatusCode::BAD_REQUEST);
         assert_eq!(status(AppError::TenantConflict), StatusCode::CONFLICT);
