@@ -5,6 +5,7 @@ pub(crate) mod engine;
 pub(crate) mod messages;
 pub(crate) mod provider;
 pub(crate) mod queue;
+pub(crate) mod tenants;
 pub(crate) mod webhooks;
 
 pub(crate) use engine::Engine;

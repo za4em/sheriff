@@ -1,7 +1,7 @@
 use axum::extract::FromRequestParts;
 use axum::http::{header::AUTHORIZATION, request::Parts};
 
-use crate::{app::App, error::AppError, tenants::Tenants};
+use crate::{app::App, core::tenants::Tenants, error::AppError};
 
 #[derive(Debug)]
 pub(crate) struct Tenant {
@@ -12,14 +12,15 @@ impl FromRequestParts<App> for Tenant {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &App) -> Result<Self, Self::Rejection> {
-        tenant_from_parts(parts, &state.tenants)
+        tenant_from_parts(parts, &state.tenants).await
     }
 }
 
-fn tenant_from_parts(parts: &Parts, tenants: &Tenants) -> Result<Tenant, AppError> {
+async fn tenant_from_parts(parts: &Parts, tenants: &Tenants) -> Result<Tenant, AppError> {
     let presented = presented_key(parts).ok_or(AppError::Unauthorized)?;
     let id = tenants
-        .authenticate(presented)
+        .id_for_key(presented)
+        .await?
         .ok_or(AppError::Unauthorized)?;
     Ok(Tenant { id })
 }
@@ -32,12 +33,9 @@ fn presented_key(parts: &Parts) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use axum::http::Request;
+    use sqlx::postgres::PgPoolOptions;
 
     use super::*;
-
-    fn tenants() -> Tenants {
-        Tenants::parse("local-key".to_owned(), Some(r#"{"acme":"acme-key"}"#)).unwrap()
-    }
 
     fn parts(header: Option<&str>) -> Parts {
         let mut builder = Request::builder();
@@ -47,36 +45,38 @@ mod tests {
         builder.body(()).unwrap().into_parts().0
     }
 
-    #[test]
-    fn sheriff_api_key_authenticates_as_local() {
-        let tenant = tenant_from_parts(&parts(Some("Bearer local-key")), &tenants()).unwrap();
-        assert_eq!(tenant.id, "local");
+    fn lazy_pool() -> sqlx::PgPool {
+        PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://127.0.0.1:1/none")
+            .unwrap()
     }
 
     #[test]
-    fn a_second_tenant_authenticates_as_its_own_id() {
-        let tenant = tenant_from_parts(&parts(Some("Bearer acme-key")), &tenants()).unwrap();
-        assert_eq!(tenant.id, "acme");
+    fn presented_key_reads_only_a_bearer_token() {
+        assert_eq!(presented_key(&parts(None)), None);
+        assert_eq!(presented_key(&parts(Some("bearer local-key"))), None);
+        assert_eq!(presented_key(&parts(Some("Basic local-key"))), None);
+        assert_eq!(presented_key(&parts(Some("Bearer"))), None);
+        assert_eq!(
+            presented_key(&parts(Some("Bearer local-key"))),
+            Some("local-key")
+        );
     }
 
-    #[test]
-    fn a_missing_or_wrong_key_is_unauthorized() {
-        let tenants = tenants();
-        assert_eq!(
-            tenant_from_parts(&parts(None), &tenants).unwrap_err(),
-            AppError::Unauthorized
-        );
-        assert_eq!(
-            tenant_from_parts(&parts(Some("Bearer nope")), &tenants).unwrap_err(),
-            AppError::Unauthorized
-        );
-        assert_eq!(
-            tenant_from_parts(&parts(Some("bearer local-key")), &tenants).unwrap_err(),
-            AppError::Unauthorized
-        );
-        assert_eq!(
-            tenant_from_parts(&parts(Some("Basic local-key")), &tenants).unwrap_err(),
-            AppError::Unauthorized
-        );
+    #[tokio::test]
+    async fn a_missing_or_non_bearer_token_is_unauthorized() {
+        let tenants = Tenants::new(lazy_pool());
+        for header in [
+            None,
+            Some("bearer local-key"),
+            Some("Basic local-key"),
+            Some("Bearer"),
+        ] {
+            let err = tenant_from_parts(&parts(header), &tenants)
+                .await
+                .unwrap_err();
+            assert_eq!(err, AppError::Unauthorized);
+        }
     }
 }

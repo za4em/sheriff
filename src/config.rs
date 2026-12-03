@@ -1,13 +1,12 @@
 use std::{env, error::Error, time::Duration};
 
 use crate::core::provider::ProviderConfig;
-use crate::tenants::Tenants;
 
 pub struct Config {
     pub server: ServerConfig,
     pub(crate) database: DatabaseConfig,
     pub(crate) provider: ProviderConfig,
-    pub(crate) tenants: Tenants,
+    pub(crate) api_key: String,
     pub(crate) window: i64,
     pub(crate) overlap: i64,
     pub(crate) threshold: f64,
@@ -39,7 +38,7 @@ impl Config {
                 pool_size: 20,
             },
             provider: provider(workers)?,
-            tenants: load_tenants()?,
+            api_key: required("SHERIFF_API_KEY")?,
             window,
             overlap: overlap(window)?,
             threshold: threshold()?,
@@ -49,17 +48,6 @@ impl Config {
             cache_limit: cache_limit()?,
         })
     }
-}
-
-fn load_tenants() -> Result<Tenants, Box<dyn Error>> {
-    Tenants::parse(
-        required("SHERIFF_API_KEY")?,
-        optional("SHERIFF_TENANTS").as_deref(),
-    )
-}
-
-fn optional(name: &str) -> Option<String> {
-    env::var(name).ok().filter(|value| !value.trim().is_empty())
 }
 
 fn provider(workers: usize) -> Result<ProviderConfig, Box<dyn Error>> {
