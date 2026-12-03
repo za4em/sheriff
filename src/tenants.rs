@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 
-/// One API key for each tenant. Tenant id `local` is `SHERIFF_API_KEY`.
 #[derive(Clone)]
 pub(crate) struct Tenants {
     entries: Vec<Credential>,
@@ -31,15 +30,12 @@ impl Tenants {
         Ok(Self { entries })
     }
 
-    /// Compares the presented token with every configured key.
     pub(crate) fn authenticate(&self, presented: &str) -> Option<String> {
-        let mut found = None;
-        for entry in &self.entries {
-            if keys_match(presented, &entry.key) {
-                found = Some(entry.id.clone());
-            }
-        }
-        found
+        self.entries
+            .iter()
+            .filter(|entry| keys_match(presented, &entry.key))
+            .map(|entry| entry.id.clone())
+            .last()
     }
 }
 
