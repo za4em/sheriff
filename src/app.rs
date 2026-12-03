@@ -6,12 +6,13 @@ use crate::{
     config::Config,
     core::{Engine, cache::Cache, provider::Provider, queue::Queue},
     metrics::Metrics,
+    tenants::Tenants,
 };
 
 #[derive(Clone)]
 pub struct App {
     pub(crate) engine: Engine,
-    pub(crate) api_key: String,
+    pub(crate) tenants: Tenants,
     pub(crate) metrics: Metrics,
 }
 
@@ -39,7 +40,7 @@ impl App {
         engine.serve(config.workers).await;
         Ok(Self {
             engine,
-            api_key: config.api_key,
+            tenants: config.tenants,
             metrics,
         })
     }

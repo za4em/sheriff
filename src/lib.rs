@@ -4,6 +4,7 @@ mod config;
 mod core;
 mod error;
 mod metrics;
+mod tenants;
 
 pub use app::App;
 pub use config::Config;
