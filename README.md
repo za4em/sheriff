@@ -20,7 +20,7 @@ Leave `SHERIFF_TENANTS` unset to serve only tenant `local`.
 
 A tenant id starts with a letter or a digit. The rest is letters, digits, `_`, or `-`. The id is case sensitive. Do not reuse `local`. Give each tenant its own key.
 
-Sheriff does not start when the JSON is invalid, a key is empty or shared, or a tenant id is empty, `local`, or uses another character.
+Sheriff does not start when the JSON is invalid, a key is empty or shared, or a tenant id is empty, `local`, or uses another character. A repeated id keeps the later key.
 
 A call reads and writes only that tenant's messages, decisions, and webhooks.
 
