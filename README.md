@@ -27,6 +27,8 @@ The response is `201` and this body:
 
 The new key is usable on the next request without a restart. Send `Authorization: Bearer replace-with-a-secret` for tenant `acme`.
 
+Sending the same id and the same key again returns `201`. A different key for that id, or the same key for another id, returns `409`.
+
 A tenant id starts with a letter or a digit. The rest is letters, digits, `_`, or `-`. The id is case sensitive. Do not reuse `local`. One key belongs to one tenant.
 
 A call reads and writes only that tenant's messages, decisions, and webhooks.
