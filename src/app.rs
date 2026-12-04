@@ -4,14 +4,14 @@ use sqlx::postgres::PgPoolOptions;
 
 use crate::{
     config::Config,
-    core::{Engine, cache::Cache, provider::Provider, queue::Queue},
+    core::{Engine, cache::Cache, provider::Provider, queue::Queue, tenants::Tenants},
     metrics::Metrics,
 };
 
 #[derive(Clone)]
 pub struct App {
     pub(crate) engine: Engine,
-    pub(crate) api_key: String,
+    pub(crate) tenants: Tenants,
     pub(crate) metrics: Metrics,
 }
 
@@ -22,6 +22,8 @@ impl App {
             .connect(&config.database.url)
             .await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
+        let tenants = Tenants::new(pool.clone());
+        tenants.ensure_local(&config.api_key).await?;
         let metrics = Metrics::new()?;
         let provider = Provider::from_config(config.provider)?;
         let queue = Queue::connect(&config.queue_url).await?;
@@ -39,7 +41,7 @@ impl App {
         engine.serve(config.workers).await;
         Ok(Self {
             engine,
-            api_key: config.api_key,
+            tenants,
             metrics,
         })
     }

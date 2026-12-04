@@ -2,6 +2,7 @@ mod messages;
 mod rooms;
 mod score;
 mod tenant;
+mod tenants;
 mod webhooks;
 mod ws;
 
@@ -15,6 +16,7 @@ pub(crate) fn router(app: App) -> axum::Router {
         .merge(score::routes())
         .merge(rooms::routes())
         .merge(webhooks::routes())
+        .merge(tenants::routes())
         .merge(ws::routes())
         .route_layer(middleware::from_fn_with_state(
             app.metrics.clone(),

@@ -2,7 +2,36 @@
 
 Sheriff scores chat messages. You send a batch, and each message comes back as a decision: an action (`allow`, `hide`, `mute`, or `escalate`) and a score per category.
 
-Send `Authorization: Bearer $SHERIFF_API_KEY` on every call.
+Send `Authorization: Bearer $SHERIFF_API_KEY` on every call. That key is tenant `local`.
+
+## Add a tenant
+
+`POST /v1/tenants` adds a tenant. Only tenant `local` can call it. Send `Authorization: Bearer $SHERIFF_API_KEY`.
+
+The body is:
+
+```json
+{
+  "id": "acme",
+  "api_key": "replace-with-a-secret"
+}
+```
+
+The response is `201` and this body:
+
+```json
+{
+  "id": "acme"
+}
+```
+
+The new key is usable on the next request without a restart. Send `Authorization: Bearer replace-with-a-secret` for tenant `acme`.
+
+Sending the same id and the same key again returns `201`. A different key for that id, or the same key for another id, returns `409`.
+
+A tenant id starts with a letter or a digit. The rest is letters, digits, `_`, or `-`. The id is case sensitive. Do not reuse `local`. One key belongs to one tenant.
+
+A call reads and writes only that tenant's messages, decisions, and webhooks.
 
 ## Score without saving
 

@@ -11,6 +11,7 @@ use crate::core::provider::Fault;
 #[derive(Debug, PartialEq)]
 pub(crate) enum AppError {
     Unauthorized,
+    Forbidden,
     InvalidMessage,
     MessageIncomplete { field: &'static str },
     UnknownCategory,
@@ -18,6 +19,9 @@ pub(crate) enum AppError {
     WebhookUrlInvalid,
     WebhookEncode,
     InvalidLimit,
+    InvalidTenantId,
+    TenantKeyRequired,
+    TenantConflict,
     ScoreTimeout,
     Database { action: &'static str },
     Queue { action: &'static str },
@@ -57,12 +61,16 @@ impl IntoResponse for AppError {
 fn status(err: &AppError) -> StatusCode {
     match err {
         AppError::Unauthorized => StatusCode::UNAUTHORIZED,
+        AppError::Forbidden => StatusCode::FORBIDDEN,
+        AppError::TenantConflict => StatusCode::CONFLICT,
         AppError::InvalidMessage
         | AppError::MessageIncomplete { .. }
         | AppError::UnknownCategory
         | AppError::WebhookUrlRequired
         | AppError::WebhookUrlInvalid
-        | AppError::InvalidLimit => StatusCode::BAD_REQUEST,
+        | AppError::InvalidLimit
+        | AppError::InvalidTenantId
+        | AppError::TenantKeyRequired => StatusCode::BAD_REQUEST,
         AppError::ScoreTimeout => StatusCode::GATEWAY_TIMEOUT,
         AppError::WebhookEncode
         | AppError::Database { .. }
@@ -77,6 +85,7 @@ fn client_message(err: &AppError) -> String {
         AppError::Unauthorized => {
             "The API key is missing or wrong. Send Authorization: Bearer <key>.".to_owned()
         }
+        AppError::Forbidden => "Only tenant local can add a tenant.".to_owned(),
         AppError::InvalidMessage => "Send a JSON array of messages.".to_owned(),
         AppError::MessageIncomplete { field } => {
             format!("A message needs a non-empty {field}.")
@@ -90,6 +99,12 @@ fn client_message(err: &AppError) -> String {
         }
         AppError::WebhookEncode => "A webhook body could not be encoded.".to_owned(),
         AppError::InvalidLimit => "A limit must be from 1 to 100.".to_owned(),
+        AppError::InvalidTenantId => {
+            "A tenant id starts with a letter or a digit. The rest is letters, digits, _, or -."
+                .to_owned()
+        }
+        AppError::TenantKeyRequired => "A tenant needs an API key.".to_owned(),
+        AppError::TenantConflict => "That tenant id or API key is already in use.".to_owned(),
         AppError::ScoreTimeout => "Scoring did not finish in time.".to_owned(),
         AppError::Database { action } => format!("The database failed while {action}."),
         AppError::Queue { action } => format!("The queue failed while {action}."),
@@ -100,6 +115,26 @@ fn client_message(err: &AppError) -> String {
                 provider_reason(fault)
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    use super::AppError;
+
+    #[test]
+    fn tenant_registration_errors_use_client_statuses() {
+        assert_eq!(status(AppError::Forbidden), StatusCode::FORBIDDEN);
+        assert_eq!(status(AppError::InvalidTenantId), StatusCode::BAD_REQUEST);
+        assert_eq!(status(AppError::TenantKeyRequired), StatusCode::BAD_REQUEST);
+        assert_eq!(status(AppError::TenantConflict), StatusCode::CONFLICT);
+    }
+
+    fn status(err: AppError) -> StatusCode {
+        err.into_response().status()
     }
 }
 
