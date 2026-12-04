@@ -87,7 +87,16 @@ Prometheus, on port 9090, scrapes what the process records: decisions, latency, 
 
 ## Load testing
 
-k6 can run three load tests against the mock provider. Measured numbers are not written here yet.
+k6 can run three load tests against the mock provider. `POST /v1/messages` and `GET /v1/stream` both publish to `sheriff.score`.
+
+Mock provider at 100ms, 100 workers each. Messages and sockets together, split about evenly. Highest rate where the socket median stayed under a second and every socket decision arrived. The next step up, about 100/s more, put that median over a second.
+
+| Instances | Messages/s | Socket median | 202 p95 |
+| --- | --- | --- | --- |
+| 4 | 700 | 190ms | 16ms |
+| 6 | 600 | 169ms | 19ms |
+| 8 | 600 | 297ms | 20ms |
+| 10 | 500 | 585ms | 26ms |
 
 `loadtest/score.js` calls `POST /v1/score`. `loadtest/messages.js` calls `POST /v1/messages`. Both take:
 
