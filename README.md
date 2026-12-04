@@ -69,9 +69,44 @@ Sheriff asks one set of questions about each window of messages. It scores a mes
 
 ## Save, then get the decision later
 
-`POST /v1/messages` takes the same JSON and returns `202`. The decision is stored. Sending the same `message_id` again stores another message and another decision, so a retry after a timeout can duplicate work. Register a webhook and Sheriff posts each finished decision there, including a decision that failed.
+`POST /v1/messages` takes the same JSON and returns `202`. The decision is stored. Sending the same `message_id` again stores another message and another decision, so a retry after a timeout can duplicate work.
+
+`GET /v1/rooms/{room_id}/decisions` lists that room's stored decisions, oldest timestamp first, then `message_id`. Each object has the same fields as a `POST /v1/score` result. A row can still be `pending`: `action`, `categories`, and `error` are null until the worker finishes. Poll until `status` is `ready` or `failed`.
+
+Repeat a message id as `id[]`. One id is `?id[]=m1`. Several are `?id[]=m1&id[]=m2`. `?id=m1` returns 400.
+
+Other filters:
+
+- `user_id` keeps one user.
+- `after` is a timestamp. The list keeps messages whose timestamp is greater than that value.
+- `category` keeps decisions whose score for that category is at least `SHERIFF_SCORE_THRESHOLD` (default `0.8`). An unknown name returns 400.
+- `limit` defaults to 50 and must be from 1 to 100. Anything else returns 400.
 
 `GET /v1/stream` is the same save, over a websocket. Send the JSON array as a text frame. Each decision arrives later as its own text frame. A problem before the job starts arrives immediately as `{"error":"..."}`.
+
+## Webhooks
+
+`POST /v1/webhooks` registers a URL for the tenant. The body is:
+
+```json
+{
+  "url": "https://example.com/sheriff"
+}
+```
+
+The response is `201` and this body:
+
+```json
+{
+  "id": 1,
+  "url": "https://example.com/sheriff",
+  "secret": "a-new-secret"
+}
+```
+
+The URL must start with `http://` or `https://`. An empty URL returns 400. Each call stores a new endpoint and a new secret.
+
+Sheriff posts each finished decision for a saved message to every URL for that tenant, including a decision that failed. The body is the decision JSON. `Content-Type` is `application/json`. `X-Sheriff-Signature` is the hex HMAC-SHA256 of the raw body, keyed by that endpoint's secret. The call waits up to 5 seconds. A failed post is not retried. `POST /v1/score` does not post a webhook.
 
 ## Cache
 
