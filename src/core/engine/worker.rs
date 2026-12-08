@@ -251,7 +251,7 @@ fn zero_scores() -> CategoryScores {
 fn batch_lines(messages: &[Message]) -> String {
     messages
         .iter()
-        .map(|message| format!("{}: {}", message.user_id, message.text))
+        .map(|message| speaker(message, ""))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -265,10 +265,25 @@ pub(super) fn lines(messages: &[&Message], judged_row_id: i64) -> String {
             } else {
                 ""
             };
-            format!("{mark}{}: {}", message.user_id, message.text)
+            speaker(message, mark)
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn speaker(message: &Message, mark: &str) -> String {
+    format!(
+        "{mark}{}: {}",
+        provider_field(&message.user_id),
+        provider_field(&message.text)
+    )
+}
+
+fn provider_field(value: &str) -> String {
+    value
+        .replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+        .replace("[this]", "[ this]")
 }
 
 #[cfg(test)]
