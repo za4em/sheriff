@@ -7,7 +7,9 @@
 \* Publish         cache.rs ready_decision: XADD sheriff.ready with completed_now
 \* Observe         cache/reader.rs: each instance reads the stream (not a consumer group)
 \* Claim           cache.rs claim_webhook: SET sheriff.hook.<id> NX EX
-\* Post            engine.rs observe then webhook: deliver_decision only after a won claim
+\* Post            engine.rs post_webhook: deliver_decision only after a won claim.
+\*                   The post runs on its own task. The next Observe is not held
+\*                   behind that HTTP call. Claim still happens first.
 \*
 \* UseClaim is TRUE for the code. FALSE drops the NX, which is the broken variant.
 

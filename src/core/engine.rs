@@ -115,11 +115,20 @@ impl Engine {
             if finished.completed_now
                 && let Some(decision) = decision
                 && self.claim_webhook(finished.decision_id).await
-                && let Err(err) = self.webhook(&decision).await
             {
-                tracing::error!(error = %err, "background work failed");
+                self.post_webhook(decision);
             }
         }
+    }
+
+    /// The claim already won. The HTTP post must not hold the next decision.
+    fn post_webhook(&self, decision: Decision) {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            if let Err(err) = engine.webhook(&decision).await {
+                tracing::error!(error = %err, "background work failed");
+            }
+        });
     }
 
     async fn claim_webhook(&self, decision_id: i64) -> bool {

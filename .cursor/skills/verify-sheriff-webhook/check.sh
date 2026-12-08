@@ -30,9 +30,13 @@ if len(claim) != 2 or '.arg("NX")' not in claim[1].split("fn ", 1)[0]:
 
 engine = text("src/core/engine.rs")
 observe = engine.split("async fn observe", 1)[1].split("async fn claim_webhook", 1)[0]
-if "finished.completed_now" not in observe or "claim_webhook" not in observe or "self.webhook(" not in observe:
+# `.webhook(` is engine.webhook( in post_webhook, which sits in this slice.
+# claim_webhook( also contains the letters webhook, so the dot keeps them apart.
+hook = observe.find(".webhook(")
+claim = observe.find("claim_webhook")
+if "finished.completed_now" not in observe or claim < 0 or hook < 0:
     sys.exit("observe no longer posts only after completed_now and claim_webhook.")
-if observe.find("claim_webhook") > observe.find("self.webhook("):
+if claim > hook:
     sys.exit("observe posts the webhook before claim_webhook.")
 
 ready = text("src/core/decisions/repository.rs").split("async fn mark_ready", 1)[1].split("async fn mark_failed", 1)[0]
