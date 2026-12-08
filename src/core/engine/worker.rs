@@ -274,12 +274,12 @@ pub(super) fn lines(messages: &[&Message], judged_row_id: i64) -> String {
 fn speaker(message: &Message, mark: &str) -> String {
     format!(
         "{mark}{}: {}",
-        provider_field(&message.user_id),
-        provider_field(&message.text)
+        escaped(&message.user_id),
+        escaped(&message.text)
     )
 }
 
-fn provider_field(value: &str) -> String {
+fn escaped(value: &str) -> String {
     value
         .replace("\r\n", " ")
         .replace(['\r', '\n'], " ")

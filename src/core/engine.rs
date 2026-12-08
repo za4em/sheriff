@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use sqlx::PgPool;
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
@@ -131,42 +132,46 @@ impl Engine {
         Ok(())
     }
 
-    /// Stores the batch as not retained, waits until the workers finish, then deletes the rows.
     pub(crate) async fn score(
         &self,
         tenant: &str,
         messages: Vec<IncomingMessage>,
     ) -> Result<Vec<Decision>, AppError> {
         let ids = self.create_decisions(tenant, &messages, false).await?;
+        self.finish_ephemeral(ids).await
+    }
+
+    async fn finish_ephemeral(&self, ids: Vec<i64>) -> Result<Vec<Decision>, AppError> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let waits: Vec<ScoreWait> = ids
-            .iter()
-            .copied()
-            .map(|id| self.waiting.reply(id))
-            .collect();
-        let published = self.enqueue(&ids).await;
-        if published == 0 {
-            return self.abandon(&ids, waits).await;
-        }
-        self.wait_for(waits).await?;
-        let decisions = self.decisions.get_many(&ids).await;
-        if let Err(err) = self.decisions.delete(&ids).await {
-            tracing::error!(error = %err, "background work failed");
-        }
-        decisions
+        let held = UnretainedDecisions::new(self.decisions.clone(), ids);
+        let waits = self.reply_waits(held.ids());
+        let published = self.enqueue(held.ids()).await;
+        let finished = self.ephemeral_result(published, waits, held.ids()).await;
+        held.release().await;
+        finished
     }
 
-    async fn abandon(&self, ids: &[i64], waits: Vec<ScoreWait>) -> Result<Vec<Decision>, AppError> {
-        drop(waits);
-        if let Err(err) = self.decisions.delete(ids).await {
-            tracing::error!(error = %err, "background work failed");
+    fn reply_waits(&self, ids: &[i64]) -> Vec<ScoreWait> {
+        ids.iter().copied().map(|id| self.waiting.reply(id)).collect()
+    }
+
+    async fn ephemeral_result(
+        &self,
+        published: usize,
+        waits: Vec<ScoreWait>,
+        ids: &[i64],
+    ) -> Result<Vec<Decision>, AppError> {
+        if published == 0 {
+            drop(waits);
+            return Err(queue(
+                "publishing a score job",
+                "the broker did not accept the job",
+            ));
         }
-        Err(queue(
-            "publishing a score job",
-            "the broker did not accept the job",
-        ))
+        self.wait_for(waits).await?;
+        self.decisions.get_many(ids).await
     }
 
     /// Stores the batch as retained and publishes one job for the group. Returns before the worker finishes.
@@ -252,6 +257,54 @@ impl Engine {
             Ok(result) => result,
             Err(_) => Err(AppError::ScoreTimeout),
         }
+    }
+}
+
+struct UnretainedDecisions {
+    decisions: Decisions,
+    ids: Vec<i64>,
+    armed: bool,
+}
+
+impl UnretainedDecisions {
+    fn new(decisions: Decisions, ids: Vec<i64>) -> Self {
+        Self {
+            decisions,
+            ids,
+            armed: true,
+        }
+    }
+
+    fn ids(&self) -> &[i64] {
+        &self.ids
+    }
+
+    async fn release(mut self) {
+        let deleted = self.decisions.delete(&self.ids).await;
+        self.armed = false;
+        if let Err(err) = deleted {
+            tracing::error!(error = %err, "background work failed");
+        }
+    }
+}
+
+impl Drop for UnretainedDecisions {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let decisions = self.decisions.clone();
+        let ids = std::mem::take(&mut self.ids);
+        if let Ok(runtime) = Handle::try_current() {
+            runtime.spawn(async move { delete_held(decisions, ids).await });
+        }
+    }
+}
+
+async fn delete_held(decisions: Decisions, ids: Vec<i64>) {
+    if let Err(err) = decisions.delete(&ids).await {
+        tracing::error!(error = %err, "background work failed");
     }
 }
 
@@ -356,6 +409,7 @@ mod tests {
 
     use super::*;
     use crate::core::cache::Cache;
+    use crate::core::category::Action;
     use crate::core::provider::{Provider, ProviderConfig};
     use crate::core::queue::Queue;
     use crate::error::AppError;
@@ -410,6 +464,21 @@ mod tests {
             worker::lines(&messages.iter().collect::<Vec<_>>(), 2),
             "u1: you're an idiot\n[this] u2: hello\nu3: ok"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs disposable postgres, redis, and rabbit at DATABASE_URL, CACHE_URL, and QUEUE_URL"]
+    async fn a_finished_score_leaves_no_rows() {
+        let engine = disposable_engine().await;
+        engine.serve(1).await;
+        let tenant = unique_tenant();
+        let decisions = engine
+            .score(&tenant, vec![incoming("m-done", "room-done", "u", "hello")])
+            .await
+            .unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].action, Some(Action::Allow));
+        assert_eq!(stored_rows(&engine, &tenant).await, (0, 0));
     }
 
     #[tokio::test]
