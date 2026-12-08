@@ -84,7 +84,6 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::core::decisions::Decision;
 
     #[tokio::test]
     async fn dropping_a_score_wait_removes_only_that_reply() {
@@ -121,7 +120,7 @@ mod tests {
     #[test]
     fn canceling_a_reply_leaves_a_socket() {
         let list = WaitList::default();
-        let (socket, _incoming) = mpsc::unbounded_channel::<Decision>();
+        let (socket, _incoming) = mpsc::unbounded_channel();
         list.socket(1, socket);
         list.cancel_reply(1);
         assert!(matches!(list.take(1), Some(Waiter::Socket(_))));

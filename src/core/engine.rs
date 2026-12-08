@@ -22,7 +22,17 @@ mod worker;
 use plan::{BatchConfig, plan_windows};
 use wait::{ScoreWait, WaitList, Waiter};
 
-pub(crate) type SocketSender = mpsc::UnboundedSender<Decision>;
+/// What a websocket hears for one decision id.
+///
+/// `Unreadable` means the ready signal arrived and the row could not be loaded.
+/// The socket has no second read of its own, so silence would leave it waiting.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SocketNotice {
+    Decision(Decision),
+    Unreadable,
+}
+
+pub(crate) type SocketSender = mpsc::UnboundedSender<SocketNotice>;
 
 const SCORE_WAIT: Duration = Duration::from_secs(5);
 const QUEUE_DEPTH_EVERY: Duration = Duration::from_secs(5);
@@ -268,7 +278,9 @@ fn deliver(waiter: Option<Waiter>, decision: Option<Decision>) {
         }
         Some(Waiter::Socket(socket)) => {
             if let Some(decision) = decision {
-                let _ = socket.send(decision);
+                let _ = socket.send(SocketNotice::Decision(decision));
+            } else {
+                tracing::error!("a socket decision was not in the database");
             }
         }
         None => {}
@@ -353,7 +365,10 @@ fn validate(message: &IncomingMessage) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::category::Action;
+    use crate::core::decisions::Status;
     use serde_json::json;
+    use tokio::sync::oneshot;
 
     fn incoming(message_id: &str, room_id: &str, user_id: &str, text: &str) -> IncomingMessage {
         IncomingMessage {
@@ -403,5 +418,50 @@ mod tests {
             worker::lines(&messages.iter().collect::<Vec<_>>(), 2),
             "u1: you're an idiot\n[this] u2: hello\nu3: ok"
         );
+    }
+
+    fn sample_decision() -> Decision {
+        Decision {
+            id: 1,
+            group_id: "g".to_owned(),
+            tenant: "local".to_owned(),
+            message_row_id: 1,
+            client_message_id: "m1".to_owned(),
+            status: Status::Ready,
+            action: Some(Action::Allow),
+            categories: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn a_loaded_decision_is_sent_on_the_socket() {
+        let (socket, mut incoming) = mpsc::unbounded_channel();
+        deliver(Some(Waiter::Socket(socket)), Some(sample_decision()));
+        assert!(matches!(
+            incoming.try_recv().ok(),
+            Some(SocketNotice::Decision(decision)) if decision.client_message_id == "m1"
+        ));
+    }
+
+    #[test]
+    fn a_missing_row_sends_nothing_on_the_socket() {
+        let (socket, mut incoming) = mpsc::unbounded_channel();
+        deliver(Some(Waiter::Socket(socket)), None);
+        assert!(incoming.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_failed_read_tells_the_socket() {
+        let (socket, mut incoming) = mpsc::unbounded_channel();
+        release_reply(Some(Waiter::Socket(socket)));
+        assert_eq!(incoming.try_recv().ok(), Some(SocketNotice::Unreadable));
+    }
+
+    #[test]
+    fn a_failed_read_releases_a_score_reply() {
+        let (done, mut receiver) = oneshot::channel();
+        release_reply(Some(Waiter::Reply(done)));
+        assert!(receiver.try_recv().is_ok());
     }
 }

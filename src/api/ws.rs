@@ -13,7 +13,11 @@ use tokio::sync::mpsc;
 use super::tenant::Tenant;
 use crate::{
     app::App,
-    core::{Engine, decisions::Decision, engine::SocketSender, messages::IncomingMessage},
+    core::{
+        Engine,
+        engine::{SocketNotice, SocketSender},
+        messages::IncomingMessage,
+    },
     error::AppError,
     metrics::Metrics,
 };
@@ -27,15 +31,15 @@ async fn stream(
     State(app): State<App>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    tracing::info!(tenant = %id, "websocket connected");
     let engine = app.engine.clone();
     let metrics = app.metrics.clone();
     ws.on_upgrade(move |socket| session(socket, engine, metrics, id))
 }
 
 async fn session(mut socket: WebSocket, engine: Engine, metrics: Metrics, tenant_id: String) {
+    tracing::info!(tenant = %tenant_id, "websocket connected");
     let _connection = OpenConnection::open(metrics);
-    let (reply, mut decisions) = mpsc::unbounded_channel::<Decision>();
+    let (reply, mut decisions) = mpsc::unbounded_channel();
     loop {
         tokio::select! {
             frame = socket.recv() => {
@@ -72,11 +76,20 @@ async fn read_frame(
     handle_frame(socket, engine, tenant_id, reply, frame).await
 }
 
-async fn forward_decision(socket: &mut WebSocket, decision: Option<Decision>) -> bool {
-    let Some(decision) = decision else {
-        return false;
-    };
-    send_json(socket, &decision).await
+async fn forward_decision(socket: &mut WebSocket, notice: Option<SocketNotice>) -> bool {
+    match notice {
+        None => false,
+        Some(SocketNotice::Decision(decision)) => send_json(socket, &decision).await,
+        Some(SocketNotice::Unreadable) => {
+            send_error(
+                socket,
+                &AppError::Database {
+                    action: "reading a decision",
+                },
+            )
+            .await
+        }
+    }
 }
 
 async fn handle_frame(
