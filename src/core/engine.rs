@@ -352,7 +352,14 @@ fn validate(message: &IncomingMessage) -> Result<(), AppError> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+    use crate::core::cache::Cache;
+    use crate::core::provider::{Provider, ProviderConfig};
+    use crate::core::queue::Queue;
+    use crate::error::AppError;
+    use crate::metrics::Metrics;
     use serde_json::json;
 
     fn incoming(message_id: &str, room_id: &str, user_id: &str, text: &str) -> IncomingMessage {
@@ -403,5 +410,96 @@ mod tests {
             worker::lines(&messages.iter().collect::<Vec<_>>(), 2),
             "u1: you're an idiot\n[this] u2: hello\nu3: ok"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs disposable postgres, redis, and rabbit at DATABASE_URL, CACHE_URL, and QUEUE_URL"]
+    async fn a_timed_out_score_leaves_no_rows() {
+        let engine = disposable_engine().await;
+        let tenant = unique_tenant();
+        let result = engine
+            .score(&tenant, vec![incoming("m-timeout", "room-timeout", "u", "hello")])
+            .await;
+        assert!(matches!(result, Err(AppError::ScoreTimeout)));
+        assert_eq!(stored_rows(&engine, &tenant).await, (0, 0));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs disposable postgres, redis, and rabbit at DATABASE_URL, CACHE_URL, and QUEUE_URL"]
+    async fn a_cancelled_score_leaves_no_rows() {
+        let engine = disposable_engine().await;
+        let tenant = unique_tenant();
+        let scoring = engine.clone();
+        let tenant_id = tenant.clone();
+        let task = tokio::spawn(async move {
+            scoring
+                .score(
+                    &tenant_id,
+                    vec![incoming("m-cancel", "room-cancel", "u", "hello")],
+                )
+                .await
+        });
+        wait_until(|| stored_rows(&engine, &tenant), |(messages, _)| messages > 0).await;
+        task.abort();
+        wait_until(|| stored_rows(&engine, &tenant), |(messages, decisions)| {
+            messages == 0 && decisions == 0
+        })
+        .await;
+    }
+
+    async fn disposable_engine() -> Engine {
+        let pool = crate::core::local_db::pool().await;
+        let queue = Queue::connect(&required_local("QUEUE_URL")).await.unwrap();
+        let cache = Cache::connect(&required_local("CACHE_URL"), 1000)
+            .await
+            .unwrap();
+        let provider = Provider::from_config(ProviderConfig::Mock {
+            latency: Duration::ZERO,
+        })
+        .unwrap();
+        Engine::new(pool, provider, 30, 15, 0.8, queue, cache, Metrics::new().unwrap()).unwrap()
+    }
+
+    fn required_local(name: &str) -> String {
+        let url = std::env::var(name).unwrap();
+        assert!(
+            url.contains("localhost") || url.contains("127.0.0.1"),
+            "{name} must point at this machine"
+        );
+        url
+    }
+
+    fn unique_tenant() -> String {
+        format!("score-{}", uuid::Uuid::new_v4().simple())
+    }
+
+    async fn stored_rows(engine: &Engine, tenant: &str) -> (i64, i64) {
+        let messages: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_one(&engine.pool)
+            .await
+            .unwrap();
+        let decisions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM decisions WHERE tenant_id = $1")
+                .bind(tenant)
+                .fetch_one(&engine.pool)
+                .await
+                .unwrap();
+        (messages, decisions)
+    }
+
+    async fn wait_until<F, Fut, T>(mut read: F, done: impl Fn(T) -> bool)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        for _ in 0..50 {
+            let value = read().await;
+            if done(value) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("rows did not reach the expected state");
     }
 }
