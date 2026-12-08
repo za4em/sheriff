@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use sqlx::PgPool;
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
@@ -131,42 +132,46 @@ impl Engine {
         Ok(())
     }
 
-    /// Stores the batch as not retained, waits until the workers finish, then deletes the rows.
     pub(crate) async fn score(
         &self,
         tenant: &str,
         messages: Vec<IncomingMessage>,
     ) -> Result<Vec<Decision>, AppError> {
         let ids = self.create_decisions(tenant, &messages, false).await?;
+        self.finish_ephemeral(ids).await
+    }
+
+    async fn finish_ephemeral(&self, ids: Vec<i64>) -> Result<Vec<Decision>, AppError> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let waits: Vec<ScoreWait> = ids
-            .iter()
-            .copied()
-            .map(|id| self.waiting.reply(id))
-            .collect();
-        let published = self.enqueue(&ids).await;
-        if published == 0 {
-            return self.abandon(&ids, waits).await;
-        }
-        self.wait_for(waits).await?;
-        let decisions = self.decisions.get_many(&ids).await;
-        if let Err(err) = self.decisions.delete(&ids).await {
-            tracing::error!(error = %err, "background work failed");
-        }
-        decisions
+        let held = UnretainedDecisions::new(self.decisions.clone(), ids);
+        let waits = self.reply_waits(held.ids());
+        let published = self.enqueue(held.ids()).await;
+        let finished = self.ephemeral_result(published, waits, held.ids()).await;
+        held.release().await;
+        finished
     }
 
-    async fn abandon(&self, ids: &[i64], waits: Vec<ScoreWait>) -> Result<Vec<Decision>, AppError> {
-        drop(waits);
-        if let Err(err) = self.decisions.delete(ids).await {
-            tracing::error!(error = %err, "background work failed");
+    fn reply_waits(&self, ids: &[i64]) -> Vec<ScoreWait> {
+        ids.iter().copied().map(|id| self.waiting.reply(id)).collect()
+    }
+
+    async fn ephemeral_result(
+        &self,
+        published: usize,
+        waits: Vec<ScoreWait>,
+        ids: &[i64],
+    ) -> Result<Vec<Decision>, AppError> {
+        if published == 0 {
+            drop(waits);
+            return Err(queue(
+                "publishing a score job",
+                "the broker did not accept the job",
+            ));
         }
-        Err(queue(
-            "publishing a score job",
-            "the broker did not accept the job",
-        ))
+        self.wait_for(waits).await?;
+        self.decisions.get_many(ids).await
     }
 
     /// Stores the batch as retained and publishes one job for the group. Returns before the worker finishes.
@@ -252,6 +257,54 @@ impl Engine {
             Ok(result) => result,
             Err(_) => Err(AppError::ScoreTimeout),
         }
+    }
+}
+
+struct UnretainedDecisions {
+    decisions: Decisions,
+    ids: Vec<i64>,
+    armed: bool,
+}
+
+impl UnretainedDecisions {
+    fn new(decisions: Decisions, ids: Vec<i64>) -> Self {
+        Self {
+            decisions,
+            ids,
+            armed: true,
+        }
+    }
+
+    fn ids(&self) -> &[i64] {
+        &self.ids
+    }
+
+    async fn release(mut self) {
+        let deleted = self.decisions.delete(&self.ids).await;
+        self.armed = false;
+        if let Err(err) = deleted {
+            tracing::error!(error = %err, "background work failed");
+        }
+    }
+}
+
+impl Drop for UnretainedDecisions {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let decisions = self.decisions.clone();
+        let ids = std::mem::take(&mut self.ids);
+        if let Ok(runtime) = Handle::try_current() {
+            runtime.spawn(async move { delete_held(decisions, ids).await });
+        }
+    }
+}
+
+async fn delete_held(decisions: Decisions, ids: Vec<i64>) {
+    if let Err(err) = decisions.delete(&ids).await {
+        tracing::error!(error = %err, "background work failed");
     }
 }
 
@@ -352,7 +405,15 @@ fn validate(message: &IncomingMessage) -> Result<(), AppError> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+    use crate::core::cache::Cache;
+    use crate::core::category::Action;
+    use crate::core::provider::{Provider, ProviderConfig};
+    use crate::core::queue::Queue;
+    use crate::error::AppError;
+    use crate::metrics::Metrics;
     use serde_json::json;
 
     fn incoming(message_id: &str, room_id: &str, user_id: &str, text: &str) -> IncomingMessage {
@@ -403,5 +464,111 @@ mod tests {
             worker::lines(&messages.iter().collect::<Vec<_>>(), 2),
             "u1: you're an idiot\n[this] u2: hello\nu3: ok"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs disposable postgres, redis, and rabbit at DATABASE_URL, CACHE_URL, and QUEUE_URL"]
+    async fn a_finished_score_leaves_no_rows() {
+        let engine = disposable_engine().await;
+        engine.serve(1).await;
+        let tenant = unique_tenant();
+        let decisions = engine
+            .score(&tenant, vec![incoming("m-done", "room-done", "u", "hello")])
+            .await
+            .unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].action, Some(Action::Allow));
+        assert_eq!(stored_rows(&engine, &tenant).await, (0, 0));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs disposable postgres, redis, and rabbit at DATABASE_URL, CACHE_URL, and QUEUE_URL"]
+    async fn a_timed_out_score_leaves_no_rows() {
+        let engine = disposable_engine().await;
+        let tenant = unique_tenant();
+        let result = engine
+            .score(&tenant, vec![incoming("m-timeout", "room-timeout", "u", "hello")])
+            .await;
+        assert!(matches!(result, Err(AppError::ScoreTimeout)));
+        assert_eq!(stored_rows(&engine, &tenant).await, (0, 0));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs disposable postgres, redis, and rabbit at DATABASE_URL, CACHE_URL, and QUEUE_URL"]
+    async fn a_cancelled_score_leaves_no_rows() {
+        let engine = disposable_engine().await;
+        let tenant = unique_tenant();
+        let scoring = engine.clone();
+        let tenant_id = tenant.clone();
+        let task = tokio::spawn(async move {
+            scoring
+                .score(
+                    &tenant_id,
+                    vec![incoming("m-cancel", "room-cancel", "u", "hello")],
+                )
+                .await
+        });
+        wait_until(|| stored_rows(&engine, &tenant), |(messages, _)| messages > 0).await;
+        task.abort();
+        wait_until(|| stored_rows(&engine, &tenant), |(messages, decisions)| {
+            messages == 0 && decisions == 0
+        })
+        .await;
+    }
+
+    async fn disposable_engine() -> Engine {
+        let pool = crate::core::local_db::pool().await;
+        let queue = Queue::connect(&required_local("QUEUE_URL")).await.unwrap();
+        let cache = Cache::connect(&required_local("CACHE_URL"), 1000)
+            .await
+            .unwrap();
+        let provider = Provider::from_config(ProviderConfig::Mock {
+            latency: Duration::ZERO,
+        })
+        .unwrap();
+        Engine::new(pool, provider, 30, 15, 0.8, queue, cache, Metrics::new().unwrap()).unwrap()
+    }
+
+    fn required_local(name: &str) -> String {
+        let url = std::env::var(name).unwrap();
+        assert!(
+            url.contains("localhost") || url.contains("127.0.0.1"),
+            "{name} must point at this machine"
+        );
+        url
+    }
+
+    fn unique_tenant() -> String {
+        format!("score-{}", uuid::Uuid::new_v4().simple())
+    }
+
+    async fn stored_rows(engine: &Engine, tenant: &str) -> (i64, i64) {
+        let messages: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_one(&engine.pool)
+            .await
+            .unwrap();
+        let decisions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM decisions WHERE tenant_id = $1")
+                .bind(tenant)
+                .fetch_one(&engine.pool)
+                .await
+                .unwrap();
+        (messages, decisions)
+    }
+
+    async fn wait_until<F, Fut, T>(mut read: F, done: impl Fn(T) -> bool)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        for _ in 0..50 {
+            let value = read().await;
+            if done(value) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("rows did not reach the expected state");
     }
 }
