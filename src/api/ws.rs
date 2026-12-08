@@ -80,15 +80,7 @@ async fn forward_decision(socket: &mut WebSocket, notice: Option<SocketNotice>) 
     match notice {
         None => false,
         Some(SocketNotice::Decision(decision)) => send_json(socket, &decision).await,
-        Some(SocketNotice::Unreadable) => {
-            send_error(
-                socket,
-                &AppError::Database {
-                    action: "reading a decision",
-                },
-            )
-            .await
-        }
+        Some(SocketNotice::Unreadable) => send_text(socket, &unreadable_body()).await,
     }
 }
 
@@ -136,14 +128,26 @@ struct SocketError<'a> {
     error: &'a str,
 }
 
+fn unreadable_body() -> String {
+    let message = AppError::Database {
+        action: "reading a decision",
+    }
+    .to_string();
+    encode(&SocketError { error: &message })
+}
+
 async fn send_error(socket: &mut WebSocket, err: &AppError) -> bool {
     let message = err.to_string();
     send_json(socket, &SocketError { error: &message }).await
 }
 
 async fn send_json(socket: &mut WebSocket, body: &impl Serialize) -> bool {
+    send_text(socket, &encode(body)).await
+}
+
+async fn send_text(socket: &mut WebSocket, body: &str) -> bool {
     socket
-        .send(Message::Text(encode(body).into()))
+        .send(Message::Text(body.to_owned().into()))
         .await
         .is_ok()
 }
@@ -151,4 +155,17 @@ async fn send_json(socket: &mut WebSocket, body: &impl Serialize) -> bool {
 fn encode(body: &impl Serialize) -> String {
     serde_json::to_string(body)
         .unwrap_or_else(|_| r#"{"error":"The decision could not be encoded."}"#.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unreadable_body;
+
+    #[test]
+    fn an_unreadable_decision_is_an_error_frame() {
+        assert_eq!(
+            unreadable_body(),
+            r#"{"error":"The database failed while reading a decision."}"#
+        );
+    }
 }

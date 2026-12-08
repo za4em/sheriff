@@ -107,7 +107,7 @@ impl Engine {
                 Ok(decision) => decision,
                 Err(err) => {
                     tracing::error!(error = %err, "background work failed");
-                    release_reply(waiter);
+                    fail_wait(waiter);
                     continue;
                 }
             };
@@ -265,9 +265,15 @@ impl Engine {
     }
 }
 
-fn release_reply(waiter: Option<Waiter>) {
-    if let Some(Waiter::Reply(done)) = waiter {
-        let _ = done.send(());
+fn fail_wait(waiter: Option<Waiter>) {
+    match waiter {
+        Some(Waiter::Reply(done)) => {
+            let _ = done.send(());
+        }
+        Some(Waiter::Socket(socket)) => {
+            let _ = socket.send(SocketNotice::Unreadable);
+        }
+        None => {}
     }
 }
 
@@ -454,14 +460,14 @@ mod tests {
     #[test]
     fn a_failed_read_tells_the_socket() {
         let (socket, mut incoming) = mpsc::unbounded_channel();
-        release_reply(Some(Waiter::Socket(socket)));
+        fail_wait(Some(Waiter::Socket(socket)));
         assert_eq!(incoming.try_recv().ok(), Some(SocketNotice::Unreadable));
     }
 
     #[test]
     fn a_failed_read_releases_a_score_reply() {
         let (done, mut receiver) = oneshot::channel();
-        release_reply(Some(Waiter::Reply(done)));
+        fail_wait(Some(Waiter::Reply(done)));
         assert!(receiver.try_recv().is_ok());
     }
 }
