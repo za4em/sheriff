@@ -19,7 +19,7 @@ Run it when a change edits any of these:
 - `src/core/cache.rs` `ready_decision`, `claim_webhook`
 - `src/core/cache/reader.rs` `follow_decisions`
 
-The model was last confirmed against commit `31c1dddb1f2ca23df1208e986beec81736e93a12`. If one of those functions changed after that commit, the model may be stale. Do not move the commit forward until you have read the new code, updated the model if a step changed, and this check passes. A passing run on a stale model is not a pass for the new code.
+The model was last confirmed against commit `f9a9feaf2e03392088dac773142a5f978305907e`. If one of those functions changed after that commit, the model may be stale. Do not move the commit forward until you have read the new code, updated the model if a step changed, and this check passes. A passing run on a stale model is not a pass for the new code.
 
 ## Run
 
@@ -43,7 +43,7 @@ Each action is one await in the Rust, not a whole request.
 - `Publish` is `cache.ready_decision`, an `XADD` on `sheriff.ready`.
 - `Observe` is one instance reading the next stream entry. Every instance has its own cursor. This is not a Redis consumer group.
 - `Claim` is `claim_webhook`: `SET sheriff.hook.<id> NX EX`. Only the instance that creates the key may post.
-- `Post` is `webhook` calling `deliver_decision` after that claim returned true.
+- `Post` is `webhook` calling `deliver_decision` after that claim returned true. `post_webhook` runs that call on its own task, so the next ready entry is not held behind the HTTP call. The claim still happens first, on the observer.
 
 `UseClaim = TRUE` is this code. `WebhookClaimBroken.cfg` sets `UseClaim = FALSE`, which is `claim_webhook` returning true for every instance. That variant must violate `AtMostOneWebhook`. If it passes, the invariant is no longer doing its job.
 
@@ -78,6 +78,6 @@ It does not cover:
 | `MarkReady` | `src/core/decisions/repository.rs` `mark_ready` |
 | `Observe` | `src/core/cache/reader.rs` `follow_decisions` |
 | `Claim` | `src/core/cache.rs` `claim_webhook` |
-| `Post` | `src/core/engine.rs` `observe`, `webhook` |
+| `Post` | `src/core/engine.rs` `post_webhook`, `webhook` |
 
-Sync commit: `fb68f7da1baeab44e7ec4072fd71f08b8fb7a996`.
+Sync commit: `f9a9feaf2e03392088dac773142a5f978305907e`.

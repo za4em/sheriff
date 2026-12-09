@@ -23,7 +23,17 @@ mod worker;
 use plan::{BatchConfig, plan_windows};
 use wait::{ScoreWait, WaitList, Waiter};
 
-pub(crate) type SocketSender = mpsc::UnboundedSender<Decision>;
+/// What a websocket hears for one decision id.
+///
+/// `Unreadable` means the ready signal arrived and the row could not be loaded.
+/// The socket has no second read of its own, so silence would leave it waiting.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SocketNotice {
+    Decision(Decision),
+    Unreadable,
+}
+
+pub(crate) type SocketSender = mpsc::UnboundedSender<SocketNotice>;
 
 const SCORE_WAIT: Duration = Duration::from_secs(5);
 const QUEUE_DEPTH_EVERY: Duration = Duration::from_secs(5);
@@ -98,7 +108,7 @@ impl Engine {
                 Ok(decision) => decision,
                 Err(err) => {
                     tracing::error!(error = %err, "background work failed");
-                    release_reply(waiter);
+                    fail_wait(waiter);
                     continue;
                 }
             };
@@ -106,11 +116,20 @@ impl Engine {
             if finished.completed_now
                 && let Some(decision) = decision
                 && self.claim_webhook(finished.decision_id).await
-                && let Err(err) = self.webhook(&decision).await
             {
-                tracing::error!(error = %err, "background work failed");
+                self.post_webhook(decision);
             }
         }
+    }
+
+    /// The claim already won. The HTTP post must not hold the next decision.
+    fn post_webhook(&self, decision: Decision) {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            if let Err(err) = engine.webhook(&decision).await {
+                tracing::error!(error = %err, "background work failed");
+            }
+        });
     }
 
     async fn claim_webhook(&self, decision_id: i64) -> bool {
@@ -154,7 +173,10 @@ impl Engine {
     }
 
     fn reply_waits(&self, ids: &[i64]) -> Vec<ScoreWait> {
-        ids.iter().copied().map(|id| self.waiting.reply(id)).collect()
+        ids.iter()
+            .copied()
+            .map(|id| self.waiting.reply(id))
+            .collect()
     }
 
     async fn ephemeral_result(
@@ -260,6 +282,18 @@ impl Engine {
     }
 }
 
+fn fail_wait(waiter: Option<Waiter>) {
+    match waiter {
+        Some(Waiter::Reply(done)) => {
+            let _ = done.send(());
+        }
+        Some(Waiter::Socket(socket)) => {
+            let _ = socket.send(SocketNotice::Unreadable);
+        }
+        None => {}
+    }
+}
+
 struct UnretainedDecisions {
     decisions: Decisions,
     ids: Vec<i64>,
@@ -308,12 +342,6 @@ async fn delete_held(decisions: Decisions, ids: Vec<i64>) {
     }
 }
 
-fn release_reply(waiter: Option<Waiter>) {
-    if let Some(Waiter::Reply(done)) = waiter {
-        let _ = done.send(());
-    }
-}
-
 fn deliver(waiter: Option<Waiter>, decision: Option<Decision>) {
     match waiter {
         Some(Waiter::Reply(done)) => {
@@ -321,7 +349,9 @@ fn deliver(waiter: Option<Waiter>, decision: Option<Decision>) {
         }
         Some(Waiter::Socket(socket)) => {
             if let Some(decision) = decision {
-                let _ = socket.send(decision);
+                let _ = socket.send(SocketNotice::Decision(decision));
+            } else {
+                tracing::error!("a socket decision was not in the database");
             }
         }
         None => {}
@@ -410,11 +440,13 @@ mod tests {
     use super::*;
     use crate::core::cache::Cache;
     use crate::core::category::Action;
+    use crate::core::decisions::Status;
     use crate::core::provider::{Provider, ProviderConfig};
     use crate::core::queue::Queue;
     use crate::error::AppError;
     use crate::metrics::Metrics;
     use serde_json::json;
+    use tokio::sync::oneshot;
 
     fn incoming(message_id: &str, room_id: &str, user_id: &str, text: &str) -> IncomingMessage {
         IncomingMessage {
@@ -466,6 +498,51 @@ mod tests {
         );
     }
 
+    fn sample_decision() -> Decision {
+        Decision {
+            id: 1,
+            group_id: "g".to_owned(),
+            tenant: "local".to_owned(),
+            message_row_id: 1,
+            client_message_id: "m1".to_owned(),
+            status: Status::Ready,
+            action: Some(Action::Allow),
+            categories: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn a_loaded_decision_is_sent_on_the_socket() {
+        let (socket, mut incoming) = mpsc::unbounded_channel();
+        deliver(Some(Waiter::Socket(socket)), Some(sample_decision()));
+        assert!(matches!(
+            incoming.try_recv().ok(),
+            Some(SocketNotice::Decision(decision)) if decision.client_message_id == "m1"
+        ));
+    }
+
+    #[test]
+    fn a_missing_row_sends_nothing_on_the_socket() {
+        let (socket, mut incoming) = mpsc::unbounded_channel();
+        deliver(Some(Waiter::Socket(socket)), None);
+        assert!(incoming.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_failed_read_tells_the_socket() {
+        let (socket, mut incoming) = mpsc::unbounded_channel();
+        fail_wait(Some(Waiter::Socket(socket)));
+        assert_eq!(incoming.try_recv().ok(), Some(SocketNotice::Unreadable));
+    }
+
+    #[test]
+    fn a_failed_read_releases_a_score_reply() {
+        let (done, mut receiver) = oneshot::channel();
+        fail_wait(Some(Waiter::Reply(done)));
+        assert!(receiver.try_recv().is_ok());
+    }
+
     #[tokio::test]
     #[ignore = "needs disposable postgres, redis, and rabbit at DATABASE_URL, CACHE_URL, and QUEUE_URL"]
     async fn a_finished_score_leaves_no_rows() {
@@ -487,7 +564,10 @@ mod tests {
         let engine = disposable_engine().await;
         let tenant = unique_tenant();
         let result = engine
-            .score(&tenant, vec![incoming("m-timeout", "room-timeout", "u", "hello")])
+            .score(
+                &tenant,
+                vec![incoming("m-timeout", "room-timeout", "u", "hello")],
+            )
             .await;
         assert!(matches!(result, Err(AppError::ScoreTimeout)));
         assert_eq!(stored_rows(&engine, &tenant).await, (0, 0));
@@ -508,11 +588,16 @@ mod tests {
                 )
                 .await
         });
-        wait_until(|| stored_rows(&engine, &tenant), |(messages, _)| messages > 0).await;
+        wait_until(
+            || stored_rows(&engine, &tenant),
+            |(messages, _)| messages > 0,
+        )
+        .await;
         task.abort();
-        wait_until(|| stored_rows(&engine, &tenant), |(messages, decisions)| {
-            messages == 0 && decisions == 0
-        })
+        wait_until(
+            || stored_rows(&engine, &tenant),
+            |(messages, decisions)| messages == 0 && decisions == 0,
+        )
         .await;
     }
 
@@ -526,7 +611,17 @@ mod tests {
             latency: Duration::ZERO,
         })
         .unwrap();
-        Engine::new(pool, provider, 30, 15, 0.8, queue, cache, Metrics::new().unwrap()).unwrap()
+        Engine::new(
+            pool,
+            provider,
+            30,
+            15,
+            0.8,
+            queue,
+            cache,
+            Metrics::new().unwrap(),
+        )
+        .unwrap()
     }
 
     fn required_local(name: &str) -> String {
@@ -543,11 +638,12 @@ mod tests {
     }
 
     async fn stored_rows(engine: &Engine, tenant: &str) -> (i64, i64) {
-        let messages: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE tenant_id = $1")
-            .bind(tenant)
-            .fetch_one(&engine.pool)
-            .await
-            .unwrap();
+        let messages: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM messages WHERE tenant_id = $1")
+                .bind(tenant)
+                .fetch_one(&engine.pool)
+                .await
+                .unwrap();
         let decisions: i64 =
             sqlx::query_scalar("SELECT count(*) FROM decisions WHERE tenant_id = $1")
                 .bind(tenant)
