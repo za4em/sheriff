@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sqlx::PgPool;
 use tokio::runtime::Handle;
@@ -223,9 +223,11 @@ impl Engine {
         messages: &[IncomingMessage],
         retained: bool,
     ) -> Result<Vec<i64>, AppError> {
-        for message in messages {
-            validate(message)?;
-        }
+        let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(elapsed) => elapsed.as_secs() as i64,
+            Err(_) => 0,
+        };
+        validate(messages, now)?;
         if messages.is_empty() {
             return Ok(Vec::new());
         }
@@ -235,9 +237,9 @@ impl Engine {
             .begin()
             .await
             .map_err(|err| database("saving a batch", err))?;
-        let mut stored = Vec::with_capacity(messages.len());
-        for message in messages {
-            stored.push(super::messages::insert(&mut tx, tenant, message, retained).await?);
+        let stored = super::messages::insert_new(&mut tx, tenant, messages, retained).await?;
+        if stored.is_empty() {
+            return Ok(Vec::new());
         }
         let windows = planned(&priors, &stored, self.batch);
         let group_id = uuid::Uuid::new_v4().to_string();
@@ -419,15 +421,26 @@ fn incoming_by_room(stored: &[Message]) -> Vec<(String, Vec<Message>)> {
     rooms
 }
 
-fn validate(message: &IncomingMessage) -> Result<(), AppError> {
-    for (field, value) in [
-        ("message_id", message.client_message_id.as_str()),
-        ("room_id", message.room_id.as_str()),
-        ("user_id", message.user_id.as_str()),
-        ("text", message.text.as_str()),
-    ] {
-        if value.trim().is_empty() {
-            return Err(AppError::MessageIncomplete { field });
+fn validate(messages: &[IncomingMessage], now: i64) -> Result<(), AppError> {
+    if messages.len() > 100 {
+        return Err(AppError::TooManyMessages);
+    }
+    for message in messages {
+        for (field, value) in [
+            ("message_id", message.client_message_id.as_str()),
+            ("room_id", message.room_id.as_str()),
+            ("user_id", message.user_id.as_str()),
+            ("text", message.text.as_str()),
+        ] {
+            if value.trim().is_empty() {
+                return Err(AppError::MessageIncomplete { field });
+            }
+        }
+        if message.text.chars().count() > 4000 {
+            return Err(AppError::MessageTooLong);
+        }
+        if message.timestamp.abs_diff(now) > 86400 {
+            return Err(AppError::TimestampOutOfRange);
         }
     }
     Ok(())
@@ -445,7 +458,6 @@ mod tests {
     use crate::core::queue::Queue;
     use crate::error::AppError;
     use crate::metrics::Metrics;
-    use serde_json::json;
     use tokio::sync::oneshot;
 
     fn incoming(message_id: &str, room_id: &str, user_id: &str, text: &str) -> IncomingMessage {
@@ -454,10 +466,15 @@ mod tests {
             room_id: room_id.to_owned(),
             user_id: user_id.to_owned(),
             text: text.to_owned(),
-            timestamp: 1,
-            reply_to: None,
-            meta: json!({}),
+            timestamp: unix_seconds(),
         }
+    }
+
+    fn unix_seconds() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or(0)
     }
 
     fn message(row_id: i64, room_id: &str, user_id: &str, text: &str) -> Message {
@@ -477,12 +494,58 @@ mod tests {
             ("user_id", incoming("m", "r", " ", "hi")),
             ("text", incoming("m", "r", "u", "   ")),
         ] {
+            let now = message.timestamp;
             assert!(matches!(
-                validate(&message),
+                validate(&[message], now),
                 Err(AppError::MessageIncomplete { field: got }) if got == field
             ));
         }
-        assert!(validate(&incoming("m", "r", "u", "hi")).is_ok());
+        let message = incoming("m", "r", "u", "hi");
+        assert!(validate(&[message.clone()], message.timestamp).is_ok());
+    }
+
+    #[test]
+    fn a_batch_over_100_messages_is_rejected() {
+        let now = 1_700_000_000;
+        let mut message = incoming("m", "r", "u", "hi");
+        message.timestamp = now;
+        assert!(matches!(
+            validate(&vec![message.clone(); 101], now),
+            Err(AppError::TooManyMessages)
+        ));
+        assert!(validate(&vec![message; 100], now).is_ok());
+    }
+
+    #[test]
+    fn text_over_4000_characters_is_rejected() {
+        let now = 1_700_000_000;
+        let mut over = incoming("m", "r", "u", &"á".repeat(4001));
+        over.timestamp = now;
+        assert!(matches!(
+            validate(&[over], now),
+            Err(AppError::MessageTooLong)
+        ));
+        let mut fit = incoming("m", "r", "u", &"á".repeat(4000));
+        fit.timestamp = now;
+        assert!(validate(&[fit], now).is_ok());
+    }
+
+    #[test]
+    fn a_timestamp_over_a_day_from_now_is_rejected() {
+        let now = 1_700_000_000;
+        for timestamp in [now + 86401, now - 86401] {
+            let mut message = incoming("m", "r", "u", "hi");
+            message.timestamp = timestamp;
+            assert!(matches!(
+                validate(&[message], now),
+                Err(AppError::TimestampOutOfRange)
+            ));
+        }
+        for timestamp in [now + 86400, now - 86400] {
+            let mut message = incoming("m", "r", "u", "hi");
+            message.timestamp = timestamp;
+            assert!(validate(&[message], now).is_ok());
+        }
     }
 
     #[test]
