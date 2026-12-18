@@ -74,12 +74,20 @@ impl Decisions {
         }
     }
 
-    pub(crate) async fn stale_pending(
+    pub(crate) async fn claim_stale(
         &self,
         seconds: i64,
         limit: i64,
     ) -> Result<Vec<i64>, AppError> {
-        repository::stale_pending(&self.pool, seconds, limit).await
+        repository::claim_stale(&self.pool, seconds, limit).await
+    }
+
+    pub(crate) async fn refresh_pending(&self, group_id: &str) -> Result<(), AppError> {
+        repository::refresh_pending(&self.pool, group_id).await
+    }
+
+    pub(crate) async fn purge_retained(&self, days: i64) -> Result<(), AppError> {
+        repository::purge_retained(&self.pool, days).await
     }
 
     pub(crate) async fn group(&self, group_id: &str) -> Result<Vec<Decision>, AppError> {

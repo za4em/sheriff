@@ -1,20 +1,26 @@
 mod repository;
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use hmac::{Hmac, Mac};
+use reqwest::Url;
 use reqwest::header::CONTENT_TYPE;
+use reqwest::redirect::Policy;
 use serde::Serialize;
 use sha2::Sha256;
 use sqlx::PgPool;
+use tokio::net::lookup_host;
 use uuid::Uuid;
 
 use super::decisions::Decision;
+use super::hex;
 use crate::error::AppError;
 use crate::metrics::Metrics;
 
 const SIGNATURE: &str = "X-Sheriff-Signature";
 const TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_ENDPOINTS: i64 = 10;
 
 type Signer = Hmac<Sha256>;
 
@@ -34,7 +40,10 @@ pub(crate) struct Webhooks {
 
 impl Webhooks {
     pub(crate) fn new(pool: PgPool, metrics: Metrics) -> Result<Self, reqwest::Error> {
-        let http = reqwest::Client::builder().timeout(TIMEOUT).build()?;
+        let http = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .timeout(TIMEOUT)
+            .build()?;
         Ok(Self {
             pool,
             http,
@@ -47,10 +56,18 @@ impl Webhooks {
         tenant: &str,
         url: &str,
     ) -> Result<RegisteredEndpoint, AppError> {
-        let url = require_url(url)?;
+        let parsed = require_url(url)?;
+        if repository::count(&self.pool, tenant).await? >= MAX_ENDPOINTS {
+            return Err(AppError::WebhookLimit);
+        }
+        public_addresses(&parsed).await?;
         let secret = Uuid::new_v4().simple().to_string();
-        let id = repository::insert(&self.pool, tenant, &url, &secret).await?;
-        Ok(RegisteredEndpoint { id, url, secret })
+        let id = repository::insert(&self.pool, tenant, &parsed.url, &secret).await?;
+        Ok(RegisteredEndpoint {
+            id,
+            url: parsed.url,
+            secret,
+        })
     }
 
     pub(crate) async fn deliver_decision(
@@ -70,14 +87,23 @@ impl Webhooks {
     }
 
     async fn post(&self, endpoint: &repository::Endpoint, body: &[u8]) {
+        if guard_stored(&endpoint.url).await.is_err() {
+            tracing::error!(url = %endpoint.url, "webhook url was refused");
+            self.metrics.webhook_failed();
+            return;
+        }
         let Some(signature) = sign(&endpoint.secret, body) else {
             tracing::error!(url = %endpoint.url, "webhook body could not be signed");
             self.metrics.webhook_failed();
             return;
         };
+        self.send_signed(&endpoint.url, &signature, body).await;
+    }
+
+    async fn send_signed(&self, url: &str, signature: &str, body: &[u8]) {
         match self
             .http
-            .post(&endpoint.url)
+            .post(url)
             .header(SIGNATURE, signature)
             .header(CONTENT_TYPE, "application/json")
             .body(body.to_vec())
@@ -87,46 +113,121 @@ impl Webhooks {
             Ok(response) if response.status().is_success() => {}
             Ok(response) => {
                 tracing::error!(
-                    url = %endpoint.url,
+                    url = %url,
                     status = %response.status(),
                     "webhook delivery failed"
                 );
                 self.metrics.webhook_failed();
             }
             Err(err) => {
-                tracing::error!(url = %endpoint.url, error = %err, "webhook delivery failed");
+                tracing::error!(url = %url, error = %err, "webhook delivery failed");
                 self.metrics.webhook_failed();
             }
         }
     }
 }
 
-fn require_url(url: &str) -> Result<String, AppError> {
-    let url = url.trim();
+struct ParsedWebhook {
+    url: String,
+    host: String,
+    port: u16,
+}
+
+fn require_url(raw: &str) -> Result<ParsedWebhook, AppError> {
+    let url = raw.trim();
     if url.is_empty() {
         return Err(AppError::WebhookUrlRequired);
     }
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
+    let parsed = Url::parse(url).map_err(|_| AppError::WebhookUrlInvalid)?;
+    let host = webhook_host(&parsed, url)?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or(AppError::WebhookUrlInvalid)?;
+    Ok(ParsedWebhook {
+        url: url.to_owned(),
+        host,
+        port,
+    })
+}
+
+fn webhook_host(url: &Url, raw: &str) -> Result<String, AppError> {
+    if url.scheme() != "https" || has_userinfo(raw) {
         return Err(AppError::WebhookUrlInvalid);
     }
-    Ok(url.to_owned())
+    let host = url.host_str().ok_or(AppError::WebhookUrlInvalid)?;
+    if !host.contains('.') {
+        return Err(AppError::WebhookUrlInvalid);
+    }
+    Ok(host.to_owned())
+}
+
+fn has_userinfo(raw: &str) -> bool {
+    let Some((_, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    authority.contains('@')
+}
+
+async fn guard_stored(url: &str) -> Result<(), AppError> {
+    let parsed = require_url(url)?;
+    public_addresses(&parsed).await
+}
+
+async fn public_addresses(parsed: &ParsedWebhook) -> Result<(), AppError> {
+    let looked_up = lookup_host((parsed.host.as_str(), parsed.port)).await;
+    let Ok(addresses) = looked_up else {
+        return Err(AppError::WebhookUrlInvalid);
+    };
+    let mut found = false;
+    for address in addresses {
+        found = true;
+        if refused_ip(address.ip()) {
+            return Err(AppError::WebhookUrlInvalid);
+        }
+    }
+    if found {
+        Ok(())
+    } else {
+        Err(AppError::WebhookUrlInvalid)
+    }
+}
+
+fn refused_ip(ip: IpAddr) -> bool {
+    match plain_ip(ip) {
+        IpAddr::V4(addr) => v4_refused(addr),
+        IpAddr::V6(addr) => v6_refused(addr),
+    }
+}
+
+fn plain_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(addr) => addr.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+fn v4_refused(addr: Ipv4Addr) -> bool {
+    addr.is_loopback()
+        || addr.is_unspecified()
+        || addr.is_link_local()
+        || addr.is_private()
+        || addr.is_multicast()
+}
+
+fn v6_refused(addr: Ipv6Addr) -> bool {
+    addr.is_loopback()
+        || addr.is_unspecified()
+        || addr.is_unicast_link_local()
+        || addr.is_unique_local()
+        || addr.is_multicast()
 }
 
 fn sign(secret: &str, body: &[u8]) -> Option<String> {
     let mut mac = Signer::new_from_slice(secret.as_bytes()).ok()?;
     mac.update(body);
     let digest = mac.finalize().into_bytes();
-    Some(hex_encode(&digest))
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(DIGITS[(byte >> 4) as usize] as char);
-        out.push(DIGITS[(byte & 0x0f) as usize] as char);
-    }
-    out
+    Some(hex::encode(&digest))
 }
 
 #[cfg(test)]
@@ -134,7 +235,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn url_must_be_present_and_absolute() {
+    fn url_must_be_https_on_a_dotted_host_without_userinfo() {
         assert!(matches!(
             require_url("  "),
             Err(AppError::WebhookUrlRequired)
@@ -143,14 +244,62 @@ mod tests {
             require_url("example.com/hook"),
             Err(AppError::WebhookUrlInvalid)
         ));
+        assert!(matches!(
+            require_url("http://example.com/hook"),
+            Err(AppError::WebhookUrlInvalid)
+        ));
+        assert!(matches!(
+            require_url("https://user:pass@example.com/hook"),
+            Err(AppError::WebhookUrlInvalid)
+        ));
+        assert!(matches!(
+            require_url("https://user@example.com/hook"),
+            Err(AppError::WebhookUrlInvalid)
+        ));
+        assert!(matches!(
+            require_url("https://@example.com/hook"),
+            Err(AppError::WebhookUrlInvalid)
+        ));
+        assert!(matches!(
+            require_url("https://postgres/hook"),
+            Err(AppError::WebhookUrlInvalid)
+        ));
+        assert!(matches!(
+            require_url("https://localhost/hook"),
+            Err(AppError::WebhookUrlInvalid)
+        ));
+        let parsed = require_url("  https://example.com/hook  ").unwrap();
+        assert_eq!(parsed.url, "https://example.com/hook");
+        assert_eq!(parsed.host, "example.com");
+        assert_eq!(parsed.port, 443);
         assert_eq!(
-            require_url("  https://example.com/hook  ").unwrap(),
-            "https://example.com/hook"
+            require_url("https://example.com/hook?to=a@b").unwrap().host,
+            "example.com"
         );
-        assert_eq!(
-            require_url("http://example.com/hook").unwrap(),
-            "http://example.com/hook"
-        );
+    }
+
+    #[test]
+    fn refused_addresses_cover_each_private_range() {
+        for ip in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "169.254.1.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.0.1",
+            "224.0.0.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fc00::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(refused_ip(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(!refused_ip("1.1.1.1".parse().unwrap()));
+        assert!(!refused_ip("2606:4700:4700::1111".parse().unwrap()));
     }
 
     #[tokio::test]
@@ -187,13 +336,11 @@ mod tests {
             user_id: "u".to_owned(),
             text: body.to_owned(),
             timestamp: 1,
-            reply_to: None,
-            meta: serde_json::json!({}),
         }
     }
 
     fn hook_url(tenant: &str) -> String {
-        format!("https://hooks.example/{tenant}")
+        format!("https://1.1.1.1/{tenant}")
     }
 
     async fn isolate(

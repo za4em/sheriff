@@ -96,6 +96,15 @@ impl Cache {
     pub(crate) async fn listen_decisions(&self) -> mpsc::UnboundedReceiver<ReadyDecision> {
         reader::listen_decisions(self.client.clone()).await
     }
+
+    pub(crate) async fn ping(&self) -> Result<(), AppError> {
+        let mut connection = self.connection.clone();
+        let _: String = redis::cmd("PING")
+            .query_async(&mut connection)
+            .await
+            .map_err(|err| failed("pinging the cache", err))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

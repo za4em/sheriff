@@ -8,7 +8,6 @@ use axum::{
     routing::get,
 };
 use serde::Serialize;
-use tokio::sync::mpsc;
 
 use super::tenant::Tenant;
 use crate::{
@@ -39,9 +38,12 @@ async fn stream(
 async fn session(mut socket: WebSocket, engine: Engine, metrics: Metrics, tenant_id: String) {
     tracing::info!(tenant = %tenant_id, "websocket connected");
     let _connection = OpenConnection::open(metrics);
-    let (reply, mut decisions) = mpsc::unbounded_channel();
+    let (reply, mut decisions) = SocketSender::channel();
     loop {
         tokio::select! {
+            // A full buffer closes the socket before another notice is forwarded.
+            biased;
+            _ = reply.close_requested() => break,
             frame = socket.recv() => {
                 if !read_frame(&mut socket, &engine, &tenant_id, &reply, frame).await {
                     break;

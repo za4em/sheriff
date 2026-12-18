@@ -1,15 +1,20 @@
 use std::error::Error;
 
-use sha2::{Digest, Sha256};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use sqlx::PgPool;
 
+use super::hex;
 use crate::error::{AppError, database};
+
+type Signer = Hmac<Sha256>;
 
 pub(crate) const LOCAL_ID: &str = "local";
 
 #[derive(Clone)]
 pub(crate) struct Tenants {
     pool: PgPool,
+    pepper: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -25,35 +30,29 @@ enum Registration {
 }
 
 impl Tenants {
-    pub(crate) fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub(crate) fn new(pool: PgPool, pepper: &str) -> Self {
+        Self {
+            pool,
+            pepper: pepper.to_owned(),
+        }
     }
 
     pub(crate) async fn ensure_local(&self, api_key: &str) -> Result<(), Box<dyn Error>> {
         if api_key.trim().is_empty() {
             return Err("SHERIFF_API_KEY is required".into());
         }
-        let hash = key_hash(api_key);
-        sqlx::query(
-            "INSERT INTO tenants (id, key_hash)
-             VALUES ($1, $2)
-             ON CONFLICT (id) DO UPDATE
-             SET key_hash = EXCLUDED.key_hash
-             WHERE tenants.key_hash <> EXCLUDED.key_hash",
-        )
-        .bind(LOCAL_ID)
-        .bind(hash)
-        .execute(&self.pool)
-        .await
-        .map_err(store_local_error)?;
-        Ok(())
+        let hash = key_hash(api_key, &self.pepper);
+        if self.insert_local(&hash).await? {
+            return Ok(());
+        }
+        self.warn_when_local_differs(&hash).await
     }
 
     pub(crate) async fn id_for_key(&self, api_key: &str) -> Result<Option<String>, AppError> {
         if api_key.is_empty() {
             return Ok(None);
         }
-        let hash = key_hash(api_key);
+        let hash = key_hash(api_key, &self.pepper);
         sqlx::query_scalar("SELECT id FROM tenants WHERE key_hash = $1")
             .bind(hash)
             .fetch_optional(&self.pool)
@@ -64,11 +63,24 @@ impl Tenants {
     pub(crate) async fn register(&self, id: &str, api_key: &str) -> Result<(), AppError> {
         checked_id(id)?;
         checked_key(api_key)?;
-        let hash = key_hash(api_key);
+        let hash = key_hash(api_key, &self.pepper);
         match self.registration(id, &hash).await? {
             Registration::Stored => Ok(()),
             Registration::Conflict => Err(AppError::TenantConflict),
             Registration::Ready => self.insert_row(id, &hash).await,
+        }
+    }
+
+    pub(crate) async fn remove(&self, id: &str) -> Result<(), AppError> {
+        let removed = sqlx::query("DELETE FROM tenants WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| database("deleting a tenant", err))?;
+        if removed.rows_affected() == 0 {
+            Err(AppError::TenantNotFound)
+        } else {
+            Ok(())
         }
     }
 }
@@ -96,24 +108,17 @@ fn id_char(ch: char) -> bool {
 fn checked_key(api_key: &str) -> Result<(), AppError> {
     if api_key.trim().is_empty() {
         Err(AppError::TenantKeyRequired)
+    } else if api_key.chars().count() < 32 {
+        Err(AppError::TenantKeyTooShort)
     } else {
         Ok(())
     }
 }
 
-fn key_hash(api_key: &str) -> String {
-    let digest = Sha256::digest(api_key.as_bytes());
-    hex_encode(&digest)
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(DIGITS[(byte >> 4) as usize] as char);
-        out.push(DIGITS[(byte & 0x0f) as usize] as char);
-    }
-    out
+fn key_hash(api_key: &str, pepper: &str) -> String {
+    let mut mac = Signer::new_from_slice(pepper.as_bytes()).expect("pepper");
+    mac.update(api_key.as_bytes());
+    hex::encode(&mac.finalize().into_bytes())
 }
 
 fn classify(rows: &[StoredTenant], id: &str, hash: &str) -> Registration {
@@ -125,6 +130,46 @@ fn classify(rows: &[StoredTenant], id: &str, hash: &str) -> Registration {
 }
 
 impl Tenants {
+    async fn insert_local(&self, hash: &str) -> Result<bool, Box<dyn Error>> {
+        let inserted = sqlx::query(
+            "INSERT INTO tenants (id, key_hash)
+             VALUES ($1, $2)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(LOCAL_ID)
+        .bind(hash)
+        .execute(&self.pool)
+        .await
+        .map_err(store_local_error)?;
+        Ok(inserted.rows_affected() > 0)
+    }
+
+    async fn warn_when_local_differs(&self, hash: &str) -> Result<(), Box<dyn Error>> {
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT key_hash FROM tenants WHERE id = $1")
+                .bind(LOCAL_ID)
+                .fetch_optional(&self.pool)
+                .await?;
+        if stored.as_deref() != Some(hash) {
+            tracing::warn!(
+                "leaving the stored local key because it does not match SHERIFF_API_KEY"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn rotate_local_key(&self, api_key: &str) -> Result<(), Box<dyn Error>> {
+        let hash = key_hash(api_key, &self.pepper);
+        sqlx::query("UPDATE tenants SET key_hash = $2 WHERE id = $1")
+            .bind(LOCAL_ID)
+            .bind(hash)
+            .execute(&self.pool)
+            .await
+            .map_err(store_local_error)?;
+        Ok(())
+    }
+
     async fn registration(&self, id: &str, hash: &str) -> Result<Registration, AppError> {
         let rows: Vec<StoredTenant> =
             sqlx::query_as("SELECT id, key_hash FROM tenants WHERE id = $1 OR key_hash = $2")
@@ -178,12 +223,15 @@ mod tests {
 
     use super::*;
 
+    const PEPPER: &str = "dev-pepper";
+
     #[test]
-    fn key_hash_of_abc_is_sha256() {
+    fn key_hash_is_hmac_sha256_with_the_pepper() {
         assert_eq!(
-            key_hash("abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            key_hash("abc", PEPPER),
+            "54faa9b248d29bdf3334f39febeb1e085cc11a7ef6a24c60489d7e794d4a76b3"
         );
+        assert_ne!(key_hash("abc", PEPPER), key_hash("abc", "other-pepper"));
     }
 
     #[test]
@@ -200,13 +248,25 @@ mod tests {
     fn a_key_keeps_spaces_when_it_has_other_characters() {
         assert_eq!(checked_key(""), Err(AppError::TenantKeyRequired));
         assert_eq!(checked_key(" \n\t "), Err(AppError::TenantKeyRequired));
-        assert_eq!(checked_key(" a "), Ok(()));
-        assert_ne!(key_hash(" a "), key_hash("a"));
+        assert_eq!(checked_key(" a "), Err(AppError::TenantKeyTooShort));
+        assert_eq!(
+            checked_key(&"k".repeat(31)),
+            Err(AppError::TenantKeyTooShort)
+        );
+        assert_eq!(checked_key(&"k".repeat(32)), Ok(()));
+        assert_eq!(
+            checked_key(&"é".repeat(31)),
+            Err(AppError::TenantKeyTooShort)
+        );
+        assert_eq!(checked_key(&"é".repeat(32)), Ok(()));
+        let spaced = format!(" {} ", "k".repeat(32));
+        assert_eq!(checked_key(&spaced), Ok(()));
+        assert_ne!(key_hash(&spaced, PEPPER), key_hash(spaced.trim(), PEPPER));
     }
 
     #[tokio::test]
     async fn a_bad_id_or_blank_key_fails_before_the_database() {
-        let tenants = Tenants::new(lazy_pool());
+        let tenants = Tenants::new(lazy_pool(), PEPPER);
         assert_eq!(
             tenants.register("local", "key").await.unwrap_err(),
             AppError::InvalidTenantId
@@ -222,6 +282,10 @@ mod tests {
         assert_eq!(
             tenants.register("acme", " ").await.unwrap_err(),
             AppError::TenantKeyRequired
+        );
+        assert_eq!(
+            tenants.register("acme", &"k".repeat(31)).await.unwrap_err(),
+            AppError::TenantKeyTooShort
         );
         assert_eq!(tenants.id_for_key("").await.unwrap(), None);
         let err = tenants.ensure_local("  ").await.unwrap_err();
@@ -239,7 +303,7 @@ mod tests {
         let _restore = RestoreLocal {
             url,
             prior,
-            ours: key_hash(&names.local_key),
+            ours: key_hash(&names.local_key, PEPPER),
             ids: vec![
                 names.second.clone(),
                 names.spaced.clone(),
@@ -258,6 +322,7 @@ mod tests {
         spaced: String,
         spaced_key: String,
         other: String,
+        other_key: String,
         marker: String,
         hook: String,
     }
@@ -271,8 +336,9 @@ mod tests {
                 spaced: format!("s{nonce}"),
                 spaced_key: format!(" {nonce} "),
                 other: format!("u{nonce}"),
+                other_key: format!("other-{nonce}"),
                 marker: format!("m{nonce}"),
-                hook: format!("https://hooks.example/{nonce}"),
+                hook: format!("https://1.1.1.1/{nonce}"),
             }
         }
     }
@@ -389,6 +455,12 @@ mod tests {
             .await
     }
 
+    async fn local_row(pool: &PgPool) -> Result<Option<(String, String)>, sqlx::Error> {
+        sqlx::query_as("SELECT key_hash, xmin::text FROM tenants WHERE id = 'local'")
+            .fetch_optional(pool)
+            .await
+    }
+
     async fn local_version(pool: &PgPool) -> Result<(String, String), sqlx::Error> {
         sqlx::query_as("SELECT key_hash, xmin::text FROM tenants WHERE id = 'local'")
             .fetch_one(pool)
@@ -403,12 +475,20 @@ mod tests {
     }
 
     async fn exercise(pool: &PgPool, names: &Names) -> Result<(), Box<dyn Error>> {
-        let tenants = Tenants::new(pool.clone());
+        let tenants = Tenants::new(pool.clone(), PEPPER);
+        let existing = local_row(pool).await?;
         tenants
             .ensure_local(&names.local_key)
             .await
             .map_err(|err| err.to_string())?;
-        let hash = key_hash(&names.local_key);
+        if let Some(version) = existing {
+            assert_eq!(local_version(pool).await?, version);
+        }
+        tenants
+            .rotate_local_key(&names.local_key)
+            .await
+            .map_err(|err| err.to_string())?;
+        let hash = key_hash(&names.local_key, PEPPER);
         let version = local_version(pool).await?;
         assert_eq!(version.0, hash);
         tenants
@@ -421,7 +501,7 @@ mod tests {
         assert_eq!(tenant_count(pool, &names.second).await?, 1);
         assert_eq!(
             stored_hash(pool, &names.second).await?.as_deref(),
-            Some(key_hash(&names.second_key).as_str())
+            Some(key_hash(&names.second_key, PEPPER).as_str())
         );
         assert_eq!(
             tenants.id_for_key(&names.local_key).await?.as_deref(),
@@ -434,7 +514,7 @@ mod tests {
         assert_eq!(tenants.id_for_key("wrong-key").await?, None);
         assert_eq!(
             tenants
-                .register(&names.second, "other-key")
+                .register(&names.second, &names.other_key)
                 .await
                 .unwrap_err(),
             AppError::TenantConflict
@@ -449,13 +529,12 @@ mod tests {
         assert_eq!(tenant_count(pool, &names.other).await?, 0);
         assert_eq!(
             stored_hash(pool, &names.second).await?.as_deref(),
-            Some(key_hash(&names.second_key).as_str())
+            Some(key_hash(&names.second_key, PEPPER).as_str())
         );
-        let err = tenants
+        tenants
             .ensure_local(&names.second_key)
             .await
-            .expect_err("local accepted another tenant key");
-        assert!(err.to_string().contains("already used"), "{err}");
+            .map_err(|err| err.to_string())?;
         assert_eq!(local_version(pool).await?, version);
         tenants.register(&names.spaced, &names.spaced_key).await?;
         assert_eq!(
@@ -482,7 +561,7 @@ mod tests {
     ) -> Result<(), AppError> {
         let room = format!("room-{marker}");
         let right_body = format!("{marker}-right");
-        let right_hook = format!("https://hooks.example/{right}");
+        let right_hook = format!("https://1.1.1.1/{right}");
         let mut connection = pool
             .acquire()
             .await
@@ -551,8 +630,6 @@ mod tests {
             user_id: "u".to_owned(),
             text: body.to_owned(),
             timestamp: 1,
-            reply_to: None,
-            meta: serde_json::json!({}),
         }
     }
 
