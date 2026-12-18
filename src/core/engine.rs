@@ -328,6 +328,18 @@ impl Engine {
             Err(_) => Err(AppError::ScoreTimeout),
         }
     }
+
+    /// Postgres `SELECT 1` and Redis `PING`. Each flag is true when that store answers.
+    pub(crate) async fn probe(&self) -> (bool, bool) {
+        let postgres = sqlx::query("SELECT 1")
+            .fetch_one(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(|err| database("probing", err))
+            .is_ok();
+        let redis = self.cache.ping().await.is_ok();
+        (postgres, redis)
+    }
 }
 
 struct WebhookClaim {
