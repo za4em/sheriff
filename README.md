@@ -2,7 +2,7 @@
 
 Sheriff scores chat messages. You send a batch, and each message comes back as a decision: an action (`allow`, `hide`, `mute`, or `escalate`) and a score per category.
 
-Send `Authorization: Bearer $SHERIFF_API_KEY` on every call. That key is tenant `local`.
+Send `Authorization: Bearer $SHERIFF_API_KEY` on every call. That key is tenant `local`. The process also needs `SHERIFF_KEY_PEPPER`. Tenant keys are stored as an HMAC of that pepper. Starting the process inserts the local key when that row is missing. A different `SHERIFF_API_KEY` does not replace the stored key.
 
 ## Add a tenant
 
@@ -25,9 +25,11 @@ The response is `201` and this body:
 }
 ```
 
-The new key is usable on the next request without a restart. Send `Authorization: Bearer replace-with-a-secret` for tenant `acme`.
+The new key is usable on the next request without a restart. Send `Authorization: Bearer replace-with-a-secret` for tenant `acme`. The key must be at least 32 characters. A shorter key returns 400. `SHERIFF_API_KEY` is not held to that length.
 
 Sending the same id and the same key again returns `201`. A different key for that id, or the same key for another id, returns `409`.
+
+`DELETE /v1/tenants/{id}` removes that tenant's key. Only tenant `local` can call it. Deleting `local` returns 403. A missing id returns 404. Messages, decisions, and webhooks stay.
 
 A tenant id starts with a letter or a digit. The rest is letters, digits, `_`, or `-`. The id is case sensitive. Do not reuse `local`. One key belongs to one tenant.
 
@@ -36,6 +38,8 @@ A call reads and writes only that tenant's messages, decisions, and webhooks.
 ## Score without saving
 
 `POST /v1/score` returns one result per message. It is a one-time call: those messages are not kept, they are not used as context for later messages, and the other endpoints do not return them. If scoring does not finish within 5 seconds, the call returns 504.
+
+A request holds at most 100 messages. `text` holds at most 4000 characters. `timestamp` must be within 86400 seconds of the server clock. Anything outside those limits returns 400. An unknown field returns 400.
 
 ```json
 [
@@ -69,7 +73,9 @@ Sheriff asks one set of questions about each window of messages. It scores a mes
 
 ## Save, then get the decision later
 
-`POST /v1/messages` takes the same JSON and returns `202`. The decision is stored. Sending the same `message_id` again stores another message and another decision, so a retry after a timeout can duplicate work.
+`POST /v1/messages` takes the same JSON and returns `202`. The decision is stored. Sending the same `message_id` again, with the same `room_id`, `user_id`, and `text`, returns `202` and does not score it again. A different `room_id`, `user_id`, or `text` for that id returns 409.
+
+Retained messages older than `SHERIFF_RETENTION_DAYS` are deleted. The default is 30. `0` keeps every row. A message that a pending score still needs is kept.
 
 `GET /v1/rooms/{room_id}/decisions` lists that room's stored decisions, oldest timestamp first, then `message_id`. Each object has the same fields as a `POST /v1/score` result. A row can still be `pending`: `action`, `categories`, and `error` are null until the worker finishes. Poll until `status` is `ready` or `failed`.
 
@@ -104,7 +110,7 @@ The response is `201` and this body:
 }
 ```
 
-The URL must start with `http://` or `https://`. An empty URL returns 400. Each call stores a new endpoint and a new secret.
+The URL must be `https`, and the host must be a public name that contains a dot. A private, loopback, or link-local address is refused. An empty URL, or one that fails those checks, returns 400. A tenant can store 10 URLs. The 11th returns 400. Each call stores a new endpoint and a new secret.
 
 Sheriff posts each finished decision for a saved message to every URL for that tenant, including a decision that failed. The body is the decision JSON. `Content-Type` is `application/json`. `X-Sheriff-Signature` is the hex HMAC-SHA256 of the raw body, keyed by that endpoint's secret. The call waits up to 5 seconds. A failed post is not retried. `POST /v1/score` does not post a webhook.
 
@@ -118,7 +124,7 @@ RabbitMQ is the queue, on port 5672. A score job goes there so any instance can 
 
 ## Observability
 
-Prometheus, on port 9090, scrapes what the process records: decisions, latency, queue depth, retries, webhook failures, and open websockets. Grafana, on port 3001, shows that scrape.
+`GET /health` returns 200 when Postgres and Redis answer, and 503 otherwise. The body is empty. `GET /metrics` is on port 9091. Prometheus, on port 9090, scrapes that port: decisions, latency, queue depth, retries, webhook failures, and open websockets. Grafana, on port 3001, shows that scrape.
 
 ## Load testing
 
