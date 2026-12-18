@@ -133,13 +133,20 @@ impl Engine {
     }
 
     async fn claim_webhook(&self, decision_id: i64) -> bool {
-        match self.cache.claim_webhook(decision_id).await {
-            Ok(claimed) => claimed,
-            Err(err) => {
+        let claimed = self.cache.claim_webhook(decision_id).await;
+        if let Err(err) = &claimed {
+            tracing::error!(error = %err, "background work failed");
+        }
+        let outcome = webhook_claim(match claimed {
+            Ok(won) => Ok(won),
+            Err(_) => Err(()),
+        });
+        if outcome.retry {
+            if let Err(err) = self.cache.ready_decision(decision_id, true).await {
                 tracing::error!(error = %err, "background work failed");
-                false
             }
         }
+        outcome.post
     }
 
     async fn webhook(&self, decision: &Decision) -> Result<(), AppError> {
@@ -279,6 +286,26 @@ impl Engine {
             Ok(result) => result,
             Err(_) => Err(AppError::ScoreTimeout),
         }
+    }
+}
+
+struct WebhookClaim {
+    post: bool,
+    retry: bool,
+}
+
+/// Post when this instance won the claim.
+/// Retry only when the cache call failed. A lost reply leaves the key, and the next claim does not post.
+fn webhook_claim(claimed: Result<bool, ()>) -> WebhookClaim {
+    match claimed {
+        Ok(won) => WebhookClaim {
+            post: won,
+            retry: false,
+        },
+        Err(()) => WebhookClaim {
+            post: false,
+            retry: true,
+        },
     }
 }
 
@@ -534,6 +561,19 @@ mod tests {
         let (socket, mut incoming) = mpsc::unbounded_channel();
         fail_wait(Some(Waiter::Socket(socket)));
         assert_eq!(incoming.try_recv().ok(), Some(SocketNotice::Unreadable));
+    }
+
+    #[test]
+    fn a_cache_error_retries_the_webhook_and_a_lost_claim_does_not() {
+        let won = webhook_claim(Ok(true));
+        assert!(won.post);
+        assert!(!won.retry);
+        let lost = webhook_claim(Ok(false));
+        assert!(!lost.post);
+        assert!(!lost.retry);
+        let failed = webhook_claim(Err(()));
+        assert!(!failed.post);
+        assert!(failed.retry);
     }
 
     #[test]

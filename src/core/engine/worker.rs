@@ -65,7 +65,8 @@ fn open_rows(group: Vec<Decision>) -> Vec<Open> {
 
 async fn publish_saved(cache: &Cache, group: &[Decision]) -> Result<(), AppError> {
     for decision in group {
-        cache.ready_decision(decision.id, false).await?;
+        // The row is already saved. Still ask for the webhook. The claim stops a second post.
+        cache.ready_decision(decision.id, true).await?;
     }
     Ok(())
 }
@@ -80,6 +81,8 @@ async fn score_group(
         cache.ready_decision(job.decision_id, false).await?;
         return Ok(());
     };
+    // A group being scored is not stale. The sweep waits until this stamp is old.
+    decisions.refresh_pending(&seed.group_id).await?;
     let group = decisions.group(&seed.group_id).await?;
     if group
         .iter()

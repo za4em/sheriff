@@ -258,28 +258,117 @@ pub(super) async fn windows(pool: &PgPool, group_id: &str) -> Result<Vec<Vec<i64
     .map_err(|err| database("reading score windows", err))
 }
 
-pub(super) async fn stale_pending(
+pub(super) async fn refresh_pending(pool: &PgPool, group_id: &str) -> Result<(), AppError> {
+    sqlx::query(
+        r#"
+        UPDATE decisions
+        SET updated_at = now()
+        WHERE group_id = $1
+          AND status = $2
+        "#,
+    )
+    .bind(group_id)
+    .bind(Status::Pending)
+    .execute(pool)
+    .await
+    .map_err(|err| database("refreshing a pending decision", err))?;
+    Ok(())
+}
+
+pub(super) async fn claim_stale(
     pool: &PgPool,
     seconds: i64,
     limit: i64,
 ) -> Result<Vec<i64>, AppError> {
     sqlx::query_scalar(
         r#"
+        WITH picked AS (
+            SELECT group_id
+            FROM decisions
+            WHERE status = 'pending'
+              AND updated_at < now() - make_interval(secs => $1)
+            GROUP BY group_id
+            ORDER BY MIN(updated_at)
+            LIMIT $2
+        ),
+        claimed AS (
+            UPDATE decisions AS d
+            SET updated_at = now()
+            WHERE d.status = 'pending'
+              AND d.updated_at < now() - make_interval(secs => $1)
+              AND d.group_id IN (SELECT group_id FROM picked)
+            RETURNING d.id, d.group_id
+        )
         SELECT MIN(id)
-        FROM decisions
-        WHERE status = $1
-          AND updated_at < now() - make_interval(secs => $2)
+        FROM claimed
         GROUP BY group_id
-        ORDER BY MIN(updated_at)
-        LIMIT $3
         "#,
     )
-    .bind(Status::Pending)
     .bind(seconds as f64)
     .bind(limit)
     .fetch_all(pool)
     .await
-    .map_err(|err| database("finding stale decisions", err))
+    .map_err(|err| database("claiming stale decisions", err))
+}
+
+const EXPIRED_MESSAGES: &str = r#"
+    SELECT m.id
+    FROM messages m
+    WHERE m.retained
+      AND m.timestamp < CAST(EXTRACT(EPOCH FROM now()) AS bigint) - (CAST($1 AS bigint) * 86400)
+      AND NOT EXISTS (
+          SELECT 1
+          FROM decisions pending_row
+          WHERE pending_row.message_id = m.id
+            AND pending_row.status = 'pending'
+      )
+      AND NOT EXISTS (
+          SELECT 1
+          FROM score_windows w
+          JOIN decisions pending_row ON pending_row.group_id = w.group_id
+          WHERE pending_row.status = 'pending'
+            AND m.id = ANY (w.message_ids)
+      )
+"#;
+
+pub(super) async fn purge_retained(pool: &PgPool, days: i64) -> Result<(), AppError> {
+    if days <= 0 {
+        return Ok(());
+    }
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|err| database("deleting expired messages", err))?;
+    let delete_decisions =
+        format!("DELETE FROM decisions WHERE message_id IN ({EXPIRED_MESSAGES})");
+    sqlx::query(&delete_decisions)
+        .bind(days)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| database("deleting expired decisions", err))?;
+    let delete_messages = format!("DELETE FROM messages WHERE id IN ({EXPIRED_MESSAGES})");
+    sqlx::query(&delete_messages)
+        .bind(days)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| database("deleting expired messages", err))?;
+    sqlx::query(
+        r#"
+        DELETE FROM score_windows AS w
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM decisions d
+            WHERE d.group_id = w.group_id
+        )
+        "#,
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| database("deleting empty score windows", err))?;
+    tx.commit()
+        .await
+        .map_err(|err| database("deleting expired messages", err))?;
+    Ok(())
 }
 
 pub(super) async fn delete(pool: &PgPool, ids: &[i64]) -> Result<(), AppError> {
