@@ -83,16 +83,12 @@ pub(crate) struct Question {
     #[serde(rename = "type")]
     kind: QuestionKind,
     instructions: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    options: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum QuestionKind {
     Score,
-    #[allow(dead_code)]
-    Choice,
 }
 
 impl Question {
@@ -100,16 +96,6 @@ impl Question {
         Self {
             kind: QuestionKind::Score,
             instructions: instructions.into(),
-            options: Vec::new(),
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn choice(instructions: impl Into<String>, options: Vec<String>) -> Self {
-        Self {
-            kind: QuestionKind::Choice,
-            instructions: instructions.into(),
-            options,
         }
     }
 }

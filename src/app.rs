@@ -22,7 +22,7 @@ impl App {
             .connect(&config.database.url)
             .await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
-        let tenants = Tenants::new(pool.clone());
+        let tenants = Tenants::new(pool.clone(), &config.key_pepper);
         tenants.ensure_local(&config.api_key).await?;
         let metrics = Metrics::new()?;
         let provider = Provider::from_config(config.provider)?;

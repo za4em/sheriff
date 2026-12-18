@@ -66,7 +66,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_or_non_bearer_token_is_unauthorized() {
-        let tenants = Tenants::new(lazy_pool());
+        let tenants = Tenants::new(lazy_pool(), "dev-pepper");
         for header in [
             None,
             Some("bearer local-key"),

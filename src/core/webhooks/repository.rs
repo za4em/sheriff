@@ -29,6 +29,14 @@ pub(super) async fn insert(
     .map_err(|err| database("registering a webhook", err))
 }
 
+pub(super) async fn count(pool: &PgPool, tenant: &str) -> Result<i64, AppError> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM webhook_endpoints WHERE tenant_id = $1")
+        .bind(tenant)
+        .fetch_one(pool)
+        .await
+        .map_err(|err| database("counting webhook endpoints", err))
+}
+
 pub(super) async fn endpoints(pool: &PgPool, tenant: &str) -> Result<Vec<Endpoint>, AppError> {
     sqlx::query_as(
         r#"
