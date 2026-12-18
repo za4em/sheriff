@@ -1,9 +1,13 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use sqlx::PgPool;
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
+use tokio::sync::futures::Notified;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::{SendError, TrySendError};
 use tokio::time::MissedTickBehavior;
 
 use super::cache::{Cache, ReadyDecision};
@@ -33,7 +37,42 @@ pub(crate) enum SocketNotice {
     Unreadable,
 }
 
-pub(crate) type SocketSender = mpsc::UnboundedSender<SocketNotice>;
+/// One websocket's notices. The buffer holds 64. A full `send` completes
+/// `close_requested`, and the session returns. That drops the receiver.
+/// Clones share the notify, including the copies on the wait list.
+const SOCKET_BUFFER: usize = 64;
+
+#[derive(Clone)]
+pub(crate) struct SocketSender {
+    tx: mpsc::Sender<SocketNotice>,
+    close: Arc<Notify>,
+}
+
+impl SocketSender {
+    pub(crate) fn channel() -> (Self, mpsc::Receiver<SocketNotice>) {
+        let (tx, rx) = mpsc::channel(SOCKET_BUFFER);
+        let sender = Self {
+            tx,
+            close: Arc::new(Notify::new()),
+        };
+        (sender, rx)
+    }
+
+    pub(crate) fn send(&self, notice: SocketNotice) -> Result<(), SendError<SocketNotice>> {
+        match self.tx.try_send(notice) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(notice)) => {
+                self.close.notify_one();
+                Err(SendError(notice))
+            }
+            Err(TrySendError::Closed(notice)) => Err(SendError(notice)),
+        }
+    }
+
+    pub(crate) fn close_requested(&self) -> Notified<'_> {
+        self.close.notified()
+    }
+}
 
 const SCORE_WAIT: Duration = Duration::from_secs(5);
 const QUEUE_DEPTH_EVERY: Duration = Duration::from_secs(5);
@@ -435,6 +474,8 @@ fn validate(message: &IncomingMessage) -> Result<(), AppError> {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+    use std::task::{Context, Waker};
     use std::time::Duration;
 
     use super::*;
@@ -446,6 +487,7 @@ mod tests {
     use crate::error::AppError;
     use crate::metrics::Metrics;
     use serde_json::json;
+    use tokio::sync::mpsc::error::SendError;
     use tokio::sync::oneshot;
 
     fn incoming(message_id: &str, room_id: &str, user_id: &str, text: &str) -> IncomingMessage {
@@ -514,7 +556,7 @@ mod tests {
 
     #[test]
     fn a_loaded_decision_is_sent_on_the_socket() {
-        let (socket, mut incoming) = mpsc::unbounded_channel();
+        let (socket, mut incoming) = SocketSender::channel();
         deliver(Some(Waiter::Socket(socket)), Some(sample_decision()));
         assert!(matches!(
             incoming.try_recv().ok(),
@@ -524,16 +566,47 @@ mod tests {
 
     #[test]
     fn a_missing_row_sends_nothing_on_the_socket() {
-        let (socket, mut incoming) = mpsc::unbounded_channel();
+        let (socket, mut incoming) = SocketSender::channel();
         deliver(Some(Waiter::Socket(socket)), None);
         assert!(incoming.try_recv().is_err());
     }
 
     #[test]
     fn a_failed_read_tells_the_socket() {
-        let (socket, mut incoming) = mpsc::unbounded_channel();
+        let (socket, mut incoming) = SocketSender::channel();
         fail_wait(Some(Waiter::Socket(socket)));
         assert_eq!(incoming.try_recv().ok(), Some(SocketNotice::Unreadable));
+    }
+
+    #[tokio::test]
+    async fn a_full_buffer_reports_closed() {
+        let (socket, _incoming) = SocketSender::channel();
+        let held = socket.clone();
+        for _ in 0..64 {
+            socket.send(SocketNotice::Unreadable).unwrap();
+        }
+        assert!(matches!(
+            held.send(SocketNotice::Unreadable),
+            Err(SendError(_))
+        ));
+        tokio::time::timeout(Duration::from_secs(1), socket.close_requested())
+            .await
+            .expect("full buffer wakes the session");
+    }
+
+    #[test]
+    fn a_buffer_with_room_accepts_one_more_notice() {
+        let (socket, mut incoming) = SocketSender::channel();
+        for _ in 0..63 {
+            socket.send(SocketNotice::Unreadable).unwrap();
+        }
+        socket.send(SocketNotice::Unreadable).unwrap();
+        let waiting = std::pin::pin!(socket.close_requested());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(waiting.poll(&mut cx).is_pending());
+        for _ in 0..64 {
+            assert_eq!(incoming.try_recv().ok(), Some(SocketNotice::Unreadable));
+        }
     }
 
     #[test]

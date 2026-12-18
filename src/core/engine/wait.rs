@@ -81,8 +81,6 @@ impl WaitList {
 mod tests {
     use std::time::Duration;
 
-    use tokio::sync::mpsc;
-
     use super::*;
 
     #[tokio::test]
@@ -120,7 +118,7 @@ mod tests {
     #[test]
     fn canceling_a_reply_leaves_a_socket() {
         let list = WaitList::default();
-        let (socket, _incoming) = mpsc::unbounded_channel();
+        let (socket, _incoming) = SocketSender::channel();
         list.socket(1, socket);
         list.cancel_reply(1);
         assert!(matches!(list.take(1), Some(Waiter::Socket(_))));
