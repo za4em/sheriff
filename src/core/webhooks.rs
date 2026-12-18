@@ -187,8 +187,6 @@ mod tests {
             user_id: "u".to_owned(),
             text: body.to_owned(),
             timestamp: 1,
-            reply_to: None,
-            meta: serde_json::json!({}),
         }
     }
 
