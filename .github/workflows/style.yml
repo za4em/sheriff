@@ -16,8 +16,51 @@ jobs:
 
   rust-test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: sheriff
+          POSTGRES_PASSWORD: sheriff
+          POSTGRES_DB: sheriff
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sheriff -d sheriff"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      rabbitmq:
+        image: rabbitmq:4-management-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: sheriff
+          RABBITMQ_DEFAULT_PASS: sheriff
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgres://sheriff:sheriff@localhost:5432/sheriff
+      QUEUE_URL: amqp://sheriff:sheriff@localhost:5672/%2f
+      CACHE_URL: redis://localhost:6379
+      SHERIFF_API_KEY: dev-key
+      SHERIFF_KEY_PEPPER: dev-pepper
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: cargo test
         run: cargo test
+      - name: cargo test ignored
+        run: cargo test -- --ignored

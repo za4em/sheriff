@@ -3,11 +3,13 @@ services:
     build: .
     ports:
       - "3000:3000"
+      - "9091:9091"
     environment:
       DATABASE_URL: postgres://sheriff:sheriff@postgres:5432/sheriff
       QUEUE_URL: amqp://sheriff:sheriff@queue:5672/%2f
       CACHE_URL: redis://cache:6379
       SHERIFF_API_KEY: dev-key
+      SHERIFF_KEY_PEPPER: dev-pepper
       SHERIFF_PROVIDER: mock
       SHERIFF_PROVIDER_LATENCY_MS: 100
     depends_on:
